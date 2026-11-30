@@ -2,6 +2,27 @@
 
 Notable changes to proton-mail-mcp. Entries describe behavior visible to MCP clients.
 
+## Unreleased
+
+### Changed
+
+- **Faster IMAP metadata parsing, search/preview paths, and action-log replay.** Speeds up
+  IMAP fetch parsing, RFC 5322 header parsing, search-index batch lookups, and append-only
+  action-log replay without changing tool schemas or safety gates.
+
+## 1.31.1 - 2026-11-30
+
+### Changed
+
+- **Accept `pypdf` 7 (`pypdf>=6,<8`) and refresh the Docker runtime pins.** The package now allows
+  `pypdf` 7 alongside 6, and `docker/constraints.txt` moves to `pypdf` 7.1.1 (which includes PDF
+  parsing security and memory fixes) together with updated runtime pins (`certifi` 2026.11.20,
+  `click` 8.5.1, `pydantic` 2.14.4, `pydantic-core` 2.50.5, `pydantic-settings` 2.16.3,
+  `python-multipart` 0.0.34, `sse-starlette` 3.7.1 and `typing-inspection` 0.4.5). `mcp` stays on
+  1.30.0 (`mcp>=1.30,<2`).
+- **The Claude Code plugin runs `mcp-proton-mail` 1.31.0.** The plugin's files and `plugin/uv.lock`
+  move from 1.30.2 to 1.31.0 from PyPI.
+
 ## 1.31.0 - 2026-11-06
 
 ### Changed

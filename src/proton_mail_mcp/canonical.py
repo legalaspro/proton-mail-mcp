@@ -628,10 +628,11 @@ def resolve_indexed_views(
         holders = {
             folder for item in located if isinstance(item, Unplaced) for folder in item.holders
         }
+        holder_proofs = index.coverages(holders) if holders else {}
         for folder in sorted(holders):
             deadline.check(connection)
             current = _coverage_status(connection, folder)
-            proof = index.coverage(folder)
+            proof = holder_proofs.get(folder)
             if proof != current:
                 proof = _refresh_indexed_folder(client, connection, deadline, folder, current)
             if proof is not None:
@@ -642,11 +643,11 @@ def resolve_indexed_views(
                 return None
         for folder in sorted(proofs):
             deadline.check(connection)
-            if (
-                _coverage_status(connection, folder) != proofs[folder]
-                or index.coverage(folder) != proofs[folder]
-            ):
+            if _coverage_status(connection, folder) != proofs[folder]:
                 return None
+        rechecked = index.coverages(proofs)
+        if any(rechecked.get(folder) != expected for folder, expected in proofs.items()):
+            return None
     except CallDeadlineExceeded:
         raise
     except (MailError, imaplib.IMAP4.error, OSError):

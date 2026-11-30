@@ -23,6 +23,8 @@ or `JOBS=4` to limit concurrency, and `PYTEST_ARGS` to pass pytest options;
 Temporary test state uses the system temporary directory; `TMPDIR` can select
 another directory outside Git, as the search index refuses cache paths in a checkout.
 [ci.md](ci.md) says what GitHub Actions runs and when.
+For offline server hot-path timings (import, startup, `tools/list`, search, thread reads,
+previews and log replay), run `.venv/bin/python scripts/bench_hot_paths.py --json bench.json`.
 
 `make docs` regenerates [`docs/tools.md`](tools.md) from the registered tools; run it after
 changing a tool's docstring or arguments, or the server instructions. `make check` includes

@@ -54,9 +54,10 @@ def stored_handles(index):
 
 
 @pytest.mark.parametrize("folder", ["INBOX", "All Mail"])
-def test_search_completeness_depends_on_requested_folder_coverage(settings, folder):
+def test_search_completeness_depends_on_requested_folder_coverage(settings, monkeypatch, folder):
     from types import SimpleNamespace
 
+    monkeypatch.setattr("proton_mail_mcp.search._default_since", lambda: "2026-09-27")
     settings = replace(settings, search_index_catchup_max_messages=0)
     fake = CoverageImap(
         {

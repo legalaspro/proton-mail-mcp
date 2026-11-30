@@ -443,6 +443,23 @@ class SearchIndex:
         finally:
             self._coverage_lock.release()
 
+    def coverages(self, folders: list[str] | set[str]) -> dict[str, tuple[str, int, str] | None]:
+        """Batch-read persisted header proofs for multiple folders in one transaction."""
+        names = list(dict.fromkeys(folders))
+        if not names:
+            return {}
+        if not self._coverage_lock.acquire(timeout=1.0):
+            return dict.fromkeys(names)
+        try:
+            return self._run(
+                lambda database: {
+                    name: database.execute(_PROOF, (name,)).fetchone() for name in names
+                },
+                dict.fromkeys(names),
+            )
+        finally:
+            self._coverage_lock.release()
+
     def recovery_complete(self) -> bool:
         """Local startup gate, never a claim about current live freshness.
 
@@ -671,22 +688,66 @@ class SearchIndex:
         self, folder: str, validity: str, state: dict[str, Any], identifiers: list[str]
     ) -> list[str] | None:
         """Related UIDs from complete cached links, or None for the live fallback."""
-        if self.coverage(folder) != (validity, state["exists"], state["uidnext"]):
+        if not self._coverage_lock.acquire(timeout=1.0):
             return None
+        try:
+            expected = (validity, state["exists"], state["uidnext"])
 
-        def query(database: sqlite3.Connection) -> list[str] | None:
-            rows = database.execute(
-                "SELECT uid, thread_ids FROM messages WHERE folder = ? AND uidvalidity = ? "
-                "AND headers_known = 1",
-                (folder, validity),
-            ).fetchall()
-            # Older caches have search headers but no reply links yet.
-            if len(rows) != state["exists"] or any(links is None for _, links in rows):
-                return None
-            wanted = set(identifiers)
-            return [uid for uid, links in rows if wanted.intersection(json.loads(links))]
+            def query(database: sqlite3.Connection) -> list[str] | None:
+                if database.execute(_PROOF, (folder,)).fetchone() != expected:
+                    return None
+                total, non_null = database.execute(
+                    "SELECT COUNT(*), COUNT(thread_ids) FROM messages "
+                    "WHERE folder = ? AND uidvalidity = ? AND headers_known = 1",
+                    (folder, validity),
+                ).fetchone()
+                # Older caches have search headers but no reply links yet.
+                if total != state["exists"] or non_null != state["exists"]:
+                    return None
+                if not identifiers:
+                    return []
+                wanted = set(identifiers)
+                if all(isinstance(item, str) and item.isascii() for item in wanted):
+                    ordered = list(dict.fromkeys(identifiers))
+                    if len(ordered) <= 40:
+                        needles = [json.dumps(item) for item in ordered]
+                        clause = " OR ".join("instr(thread_ids, ?) > 0" for _ in needles)
+                        rows = database.execute(
+                            "SELECT uid, thread_ids FROM messages "
+                            "WHERE folder = ? AND uidvalidity = ? AND headers_known = 1 "
+                            f"AND ({clause})",
+                            [folder, validity, *needles],
+                        ).fetchall()
+                        return [
+                            uid for uid, links in rows if wanted.intersection(json.loads(links))
+                        ]
+                    found_uids: list[str] = []
+                    seen: set[str] = set()
+                    for start in range(0, len(ordered), 40):
+                        chunk = ordered[start : start + 40]
+                        needles = [json.dumps(item) for item in chunk]
+                        clause = " OR ".join("instr(thread_ids, ?) > 0" for _ in needles)
+                        rows = database.execute(
+                            "SELECT uid, thread_ids FROM messages "
+                            "WHERE folder = ? AND uidvalidity = ? AND headers_known = 1 "
+                            f"AND ({clause})",
+                            [folder, validity, *needles],
+                        ).fetchall()
+                        for uid, links in rows:
+                            if uid not in seen and wanted.intersection(json.loads(links)):
+                                seen.add(uid)
+                                found_uids.append(uid)
+                    return found_uids
+                rows = database.execute(
+                    "SELECT uid, thread_ids FROM messages WHERE folder = ? AND uidvalidity = ? "
+                    "AND headers_known = 1",
+                    (folder, validity),
+                ).fetchall()
+                return [uid for uid, links in rows if wanted.intersection(json.loads(links))]
 
-        return self._run(query)
+            return self._run(query)
+        finally:
+            self._coverage_lock.release()
 
     def thread_hints(self, folder: str, validity: str, identifiers: list[str]) -> list[str] | None:
         """Related UIDs from whatever links are cached, with no claim to be complete.
@@ -695,14 +756,40 @@ class SearchIndex:
         """
 
         def query(database: sqlite3.Connection) -> list[str] | None:
+            has_any = database.execute(
+                "SELECT 1 FROM messages WHERE folder = ? AND uidvalidity = ? "
+                "AND thread_ids IS NOT NULL LIMIT 1",
+                (folder, validity),
+            ).fetchone()
+            if has_any is None:
+                return None
+            if not identifiers:
+                return []
+            wanted = set(identifiers)
+            if all(isinstance(item, str) and item.isascii() for item in wanted):
+                ordered = list(dict.fromkeys(identifiers))
+                found_uids: list[str] = []
+                seen: set[str] = set()
+                for start in range(0, len(ordered), 40):
+                    chunk = ordered[start : start + 40]
+                    needles = [json.dumps(item) for item in chunk]
+                    clause = " OR ".join("instr(thread_ids, ?) > 0" for _ in needles)
+                    rows = database.execute(
+                        "SELECT uid, thread_ids FROM messages "
+                        "WHERE folder = ? AND uidvalidity = ? AND thread_ids IS NOT NULL "
+                        f"AND ({clause})",
+                        [folder, validity, *needles],
+                    ).fetchall()
+                    for uid, links in rows:
+                        if uid not in seen and wanted.intersection(json.loads(links)):
+                            seen.add(uid)
+                            found_uids.append(uid)
+                return found_uids
             rows = database.execute(
                 "SELECT uid, thread_ids FROM messages WHERE folder = ? AND uidvalidity = ? "
                 "AND thread_ids IS NOT NULL",
                 (folder, validity),
             ).fetchall()
-            if not rows:
-                return None
-            wanted = set(identifiers)
             return [uid for uid, links in rows if wanted.intersection(json.loads(links))]
 
         return self._run(query)
@@ -1411,6 +1498,8 @@ class SearchIndex:
             self._failure(error)
             return
 
+        from .mail import MailValidationError, _ids, _message_id, _plain_header_text
+
         def update(database: sqlite3.Connection) -> None:
             rows = []
             metadata_rows = []
@@ -1448,19 +1537,16 @@ class SearchIndex:
                 )
                 identifier = None
                 if has_identifier:
-                    from .mail import MailValidationError, _message_id
-
                     try:
                         if headers is not None:
-                            values = (
-                                [
+                            if hasattr(headers, "raw_items"):
+                                values = [
                                     value
                                     for name, value in headers.raw_items()
                                     if name.casefold() == "message-id"
                                 ]
-                                if hasattr(headers, "raw_items")
-                                else [headers.get("Message-ID", "")]
-                            )
+                            else:
+                                values = [headers.get("Message-ID", "")]
                             value = (
                                 str(values[0])
                                 .encode("utf-8", "surrogateescape")
@@ -1502,13 +1588,14 @@ class SearchIndex:
                     )
                 if headers is None:
                     continue
-                from .mail import _ids
-
-                thread_ids = json.dumps(
-                    ([identifier] if identifier is not None else [])
-                    + _ids(str(headers.get("References", "")))
-                    + _ids(str(headers.get("In-Reply-To", "")))
-                )
+                link_ids = [identifier] if identifier is not None else []
+                refs = _plain_header_text(headers, "References")
+                if refs:
+                    link_ids.extend(_ids(refs))
+                in_reply_to = _plain_header_text(headers, "In-Reply-To")
+                if in_reply_to:
+                    link_ids.extend(_ids(in_reply_to))
+                thread_ids = json.dumps(link_ids)
                 sender = headers.get("From")
                 if sender is None:
                     sender = ""
@@ -1518,7 +1605,7 @@ class SearchIndex:
                     except (ValueError, TypeError, AttributeError, IndexError):
                         sender = str(sender)
                 fields = [
-                    str(headers.get("Subject", "")),
+                    _plain_header_text(headers, "Subject"),
                     sender,
                     str(headers.get("To", "")),
                     str(headers.get("Cc", "")),

@@ -9,7 +9,7 @@ import time
 from email import policy
 from email.headerregistry import Address
 from email.parser import HeaderParser
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 from . import mail
@@ -63,6 +63,41 @@ def _text(value: Any) -> str:
     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else ""
 
 
+_LOCAL_PART = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+")
+_DOMAIN_PART = re.compile(r"[A-Za-z0-9.-]+")
+_ADDR_CACHE_MAX_BYTES = 256
+
+
+def _format_envelope_entry_uncached(name: bytes | None, mailbox: bytes, host: bytes) -> str | None:
+    try:
+        display_name = "" if name is None else name.decode("utf-8", errors="strict")
+    except UnicodeError:
+        return None
+    if "=?" in display_name or not display_name.isprintable():
+        return None
+    if not mailbox.isascii() or not host.isascii() or b"=?" in mailbox or b"=?" in host:
+        return None
+    local, domain = mailbox.decode("ascii"), host.decode("ascii")
+    if (
+        _LOCAL_PART.fullmatch(local) is None
+        or ".." in local
+        or local.startswith(".")
+        or local.endswith(".")
+        or _DOMAIN_PART.fullmatch(domain) is None
+        or "." not in domain
+    ):
+        return None
+    stripped_domain = domain.rstrip(".")
+    if not stripped_domain or ".." in stripped_domain or stripped_domain.startswith("."):
+        return None
+    return str(Address(display_name, local, domain))
+
+
+@lru_cache(maxsize=16384)
+def _format_envelope_entry_cached(name: bytes | None, mailbox: bytes, host: bytes) -> str | None:
+    return _format_envelope_entry_uncached(name, mailbox, host)
+
+
 def _addresses(value: Any, *, required: bool = False) -> tuple[str | None, bool]:
     """Accept UTF-8 display names and ordinary mailboxes; ambiguous data fails closed."""
     if value is None and not required:
@@ -81,28 +116,14 @@ def _addresses(value: Any, *, required: bool = False) -> tuple[str | None, bool]
             return "", True
         if name is not None and not isinstance(name, bytes):
             return "", True
-        try:
-            display_name = "" if name is None else name.decode("utf-8", errors="strict")
-        except UnicodeError:
+        total_len = (0 if name is None else len(name)) + len(mailbox) + len(host)
+        if total_len <= _ADDR_CACHE_MAX_BYTES:
+            formatted = _format_envelope_entry_cached(name, mailbox, host)
+        else:
+            formatted = _format_envelope_entry_uncached(name, mailbox, host)
+        if formatted is None:
             return "", True
-        if "=?" in display_name or any(not char.isprintable() for char in display_name):
-            return "", True
-        parts = [mailbox, host]
-        if any(
-            not part.isascii() or b"=?" in part or any(char < 32 or char == 127 for char in part)
-            for part in parts
-        ):
-            return "", True
-        local, domain = mailbox.decode("ascii"), host.decode("ascii")
-        if (
-            not re.fullmatch(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+", local)
-            or any(not part for part in local.split("."))
-            or not re.fullmatch(r"[A-Za-z0-9.-]+", domain)
-            or "." not in domain
-            or any(not part for part in domain.rstrip(".").split("."))
-        ):
-            return "", True
-        addresses.append(str(Address(display_name, local, domain)))
+        addresses.append(formatted)
     return ", ".join(addresses), False
 
 

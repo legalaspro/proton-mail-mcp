@@ -170,56 +170,79 @@ def _scan_text(
     scan.stream_broken = False
     decided = {*scan.scanned, *scan.stalled}
     wide = any(not value.isascii() for _, value in leaves)
+    prepared_leaves = [
+        (leaf, leaf[1].lower().encode("ascii") if leaf[1].isascii() else None, leaf[1].lower())
+        for leaf in leaves
+    ]
     read_cost = 1.0
-    for uid in uids:
-        if uid in decided:
-            continue
-        first = not (scan.scanned or scan.stalled)
-        if not first and not has_time(client, deadline, read_cost):
-            scan.stopped = True
-            break
-        started = time.monotonic()
-        whole_wait = False
-        try:
-            with optional_io(client, deadline, reserve=not first):
-                # With less than a socket timeout left, a cut-off read may just be out of time.
-                whole_wait = deadline.check() >= deadline.socket_timeout
-                metadata = client._metadata(
-                    connection,
-                    [uid],
-                    deadline=deadline,
-                    bodystructure=False,
-                    flags=True,
-                    raw_bytes=_TEXT_SCAN_MAX_BYTES,
-                )
-            if uid not in metadata:
-                raise MailError("Mailbox returned an incomplete message")
-        except imaplib.IMAP4.abort:
-            scan.stream_broken = True
-            break
-        except CallDeadlineExceeded:
-            scan.stream_broken = True
-            if whole_wait:
-                scan.stalled.append(uid)
+    # Batch search-index writes across the single-UID text scan so each scanned
+    # message does not open and commit SQLite on its own.
+    saved_selection = getattr(connection, "_search_selection", None)
+    search_index = getattr(connection, "_search_index", None)
+    observed_batch: dict[str, dict[str, Any]] = {}
+    if saved_selection is not None and search_index is not None:
+        connection._search_selection = None
+    try:
+        for uid in uids:
+            if uid in decided:
+                continue
+            first = not (scan.scanned or scan.stalled)
+            if not first and not has_time(client, deadline, read_cost):
+                scan.stopped = True
+                break
+            started = time.monotonic()
+            whole_wait = False
+            try:
+                with optional_io(client, deadline, reserve=not first):
+                    # With less than a socket timeout left, a cut-off read may just be out of time.
+                    whole_wait = deadline.check() >= deadline.socket_timeout
+                    metadata = client._metadata(
+                        connection,
+                        [uid],
+                        deadline=deadline,
+                        bodystructure=False,
+                        flags=True,
+                        raw_bytes=_TEXT_SCAN_MAX_BYTES,
+                    )
+                if uid not in metadata:
+                    raise MailError("Mailbox returned an incomplete message")
+            except imaplib.IMAP4.abort:
+                scan.stream_broken = True
+                break
+            except CallDeadlineExceeded:
+                scan.stream_broken = True
+                if whole_wait:
+                    scan.stalled.append(uid)
+                    scan.undecided = True
+                break
+            except (MailError, imaplib.IMAP4.error):
+                # Gone since the date search, which the page's own fetch reports, or unreadable.
                 scan.undecided = True
-            break
-        except (MailError, imaplib.IMAP4.error):
-            # Gone since the date search, which the page's own fetch reports, or unreadable.
-            scan.undecided = True
+                scan.scanned.append(uid)
+                continue
+            read_cost = max(read_cost, time.monotonic() - started)
             scan.scanned.append(uid)
-            continue
-        read_cost = max(read_cost, time.monotonic() - started)
-        scan.scanned.append(uid)
-        raw = metadata[uid].pop("raw")
-        scan.rows[uid] = metadata[uid]
-        lowered = raw.lower()
-        decoded = raw.decode("utf-8", "replace").lower() if wide else ""
-        for leaf in leaves:
-            value = leaf[1].lower()
-            if (value.encode("ascii") in lowered) if value.isascii() else (value in decoded):
-                scan.found[leaf].add(uid)
-            elif len(raw) >= _TEXT_SCAN_MAX_BYTES:
-                scan.undecided = True
+            row = metadata[uid]
+            raw = row.pop("raw")
+            scan.rows[uid] = row
+            if saved_selection is not None and not row.get("headers_truncated"):
+                observed_batch[uid] = row
+            lowered = raw.lower()
+            decoded = raw.decode("utf-8", "replace").lower() if wide else ""
+            for leaf, needle_bytes, needle_text in prepared_leaves:
+                if (
+                    (needle_bytes in lowered)
+                    if needle_bytes is not None
+                    else (needle_text in decoded)
+                ):
+                    scan.found[leaf].add(uid)
+                elif len(raw) >= _TEXT_SCAN_MAX_BYTES:
+                    scan.undecided = True
+    finally:
+        if saved_selection is not None and search_index is not None:
+            connection._search_selection = saved_selection
+            if observed_batch:
+                search_index.observe(*saved_selection, observed_batch)
     return scan
 
 

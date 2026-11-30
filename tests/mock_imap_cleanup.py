@@ -34,6 +34,25 @@ def _search_headers(raw):
     return values
 
 
+_BAD_FETCH_RE = re.compile(rb"RFC822(?!\.SIZE)")
+_HEADER_FIELDS_RE = re.compile(rb"HEADER.FIELDS \(([^)]+)\)")
+_UID_FETCH_RE = re.compile(rb"UID FETCH (\S+) (.+)")
+
+
+@lru_cache(maxsize=100_000)
+def _filtered_headers(raw, field_spec):
+    names = set(field_spec.upper().split())
+    headers = BytesParser(policy=policy.default).parsebytes(raw)
+    return (
+        b"".join(
+            name.encode() + b": " + value.encode() + b"\r\n"
+            for name, value in headers.raw_items()
+            if name.upper().encode() in names
+        )
+        + b"\r\n"
+    )
+
+
 class CleanupIMAPPeer:
     def __init__(
         self,
@@ -162,33 +181,26 @@ class CleanupIMAPPeer:
 
     @staticmethod
     def fetch(sequence, uid, raw, query):
-        assert b"BODY[" not in query and not re.search(rb"RFC822(?!\.SIZE)", query)
-        data = f"* {sequence} FETCH (UID {uid}".encode()
+        assert b"BODY[" not in query and not _BAD_FETCH_RE.search(query)
+        parts = [f"* {sequence} FETCH (UID {uid}".encode()]
         if b"ENVELOPE" in query:
-            data += b" ENVELOPE " + envelope_from_headers(raw)
+            parts.append(b" ENVELOPE ")
+            parts.append(envelope_from_headers(raw))
         if b"RFC822.SIZE" in query:
-            data += b" RFC822.SIZE " + str(len(raw)).encode()
+            parts.append(b" RFC822.SIZE " + str(len(raw)).encode())
         if b"FLAGS" in query:
-            data += b" FLAGS ()"
+            parts.append(b" FLAGS ()")
         if b"INTERNALDATE" in query:
-            data += b' INTERNALDATE "17-Oct-2026 09:00:00 +0000"'
+            parts.append(b' INTERNALDATE "17-Oct-2026 09:00:00 +0000"')
         if b"BODYSTRUCTURE" in query:
-            data += b" BODYSTRUCTURE " + PLAIN
+            parts.append(b" BODYSTRUCTURE " + PLAIN)
         if b"BODY.PEEK[HEADER" in query:
-            field_match = re.search(rb"HEADER.FIELDS \(([^)]+)\)", query)
+            field_match = _HEADER_FIELDS_RE.search(query)
             if field_match:
-                names = field_match.group(1).upper().split()
-                headers = BytesParser(policy=policy.default).parsebytes(raw)
-                raw = (
-                    b"".join(
-                        name.encode() + b": " + value.encode() + b"\r\n"
-                        for name, value in headers.raw_items()
-                        if name.upper().encode() in names
-                    )
-                    + b"\r\n"
-                )
-            data += b" BODY[HEADER] {" + str(len(raw)).encode() + b"}\r\n" + raw
-        return data + b")\r\n"
+                raw = _filtered_headers(raw, field_match.group(1))
+            parts.append(b" BODY[HEADER] {" + str(len(raw)).encode() + b"}\r\n" + raw)
+        parts.append(b")\r\n")
+        return b"".join(parts)
 
     def serve(self, sock):
         selected = None
@@ -199,8 +211,12 @@ class CleanupIMAPPeer:
                 sock.sendall(b"* OK mock cleanup mailbox ready\r\n")
                 while line := reader.readline():
                     tag, _, command = line.rstrip(b"\r\n").partition(b" ")
-                    words = shlex.split(command.decode())
-                    operation = words[1].upper() if words[0] == "UID" else words[0].upper()
+                    if command.startswith(b"UID FETCH "):
+                        words = ["UID", "FETCH"]
+                        operation = "FETCH"
+                    else:
+                        words = shlex.split(command.decode())
+                        operation = words[1].upper() if words[0] == "UID" else words[0].upper()
                     # Record commands for safety assertions, omitting dummy credentials.
                     self.commands.append((selected, b"LOGIN" if operation == "LOGIN" else command))
                     if self.clock is not None:
@@ -256,11 +272,14 @@ class CleanupIMAPPeer:
                         if criteria[:1] == ["UID"]:
                             available = self.uids(criteria[1], available)
                             criteria = criteria[2:]
-                        for uid in available:
-                            if self.stopped.is_set():
-                                return
-                            if self.matches(self.folders[selected][uid], criteria):
-                                result.append(uid)
+                        if criteria == ["ALL"]:
+                            result = list(available)
+                        else:
+                            for uid in available:
+                                if self.stopped.is_set():
+                                    return
+                                if self.matches(self.folders[selected][uid], criteria):
+                                    result.append(uid)
                         response = b"* SEARCH " + " ".join(result).encode() + b"\r\n" + done
                         if words[-2:] == ["UID", "1:*"] and (
                             self.reject_uid_search == "all"
@@ -269,7 +288,7 @@ class CleanupIMAPPeer:
                         ):
                             response = tag + b" NO no such message\r\n"
                     elif operation == "FETCH":
-                        match = re.fullmatch(rb"UID FETCH (\S+) (.+)", command)
+                        match = _UID_FETCH_RE.fullmatch(command)
                         sequence, query = match.groups()
                         response = (
                             b"".join(

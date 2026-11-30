@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import random
 import re
 import socket
 import traceback
@@ -22,6 +23,7 @@ from proton_mail_mcp.mail import (
     MailClient,
     MailError,
     MailValidationError,
+    _parse_header_bytes,
 )
 from proton_mail_mcp.security import Credentials
 from proton_mail_mcp.threading import MAX_THREAD_BODY_BYTES
@@ -42,6 +44,19 @@ class FakeMessage:
     internaldate: str | None = None
 
 
+_WEEKDAY_PREFIXES = ("Mon, ", "Tue, ", "Wed, ", "Thu, ", "Fri, ", "Sat, ", "Sun, ")
+
+
+def _plain_ascii_field(value):
+    return (
+        type(value) is str
+        and value.isascii()
+        and "\r" not in value
+        and "\n" not in value
+        and len(value) <= 60
+    )
+
+
 def message(
     identifier,
     *,
@@ -54,23 +69,45 @@ def message(
     internaldate=None,
     flags=None,
 ):
-    # Message-ID, References, and In-Reply-To cannot use RFC 2047 encoded words.
-    # Python 3.14 enforces their ASCII policy: international fixtures need UTF-8.
-    international_ids = any(
-        value and not value.isascii() for value in (identifier, references, reply)
-    )
-    headers = EmailMessage(policy=policy.SMTPUTF8 if international_ids else policy.SMTP)
-    headers["Message-ID"] = identifier
-    headers["From"] = "Sender <sender@example.com>"
-    headers["To"] = "reader@example.com"
-    headers["Subject"] = subject
-    headers["Date"] = date
-    if references:
-        headers["References"] = references
-    if reply:
-        headers["In-Reply-To"] = reply
+    if (
+        _plain_ascii_field(identifier)
+        and _plain_ascii_field(subject)
+        and _plain_ascii_field(date)
+        and date.startswith(_WEEKDAY_PREFIXES)
+        and (references is None or _plain_ascii_field(references))
+        and (reply is None or _plain_ascii_field(reply))
+    ):
+        lines = [
+            f"Message-ID: {identifier}",
+            "From: Sender <sender@example.com>",
+            "To: reader@example.com",
+            f"Subject: {subject}",
+            f"Date: {date}",
+        ]
+        if references:
+            lines.append(f"References: {references}")
+        if reply:
+            lines.append(f"In-Reply-To: {reply}")
+        raw_headers = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+    else:
+        # Message-ID, References, and In-Reply-To cannot use RFC 2047 encoded words.
+        # Python 3.14 enforces their ASCII policy: international fixtures need UTF-8.
+        international_ids = any(
+            value and not value.isascii() for value in (identifier, references, reply)
+        )
+        headers = EmailMessage(policy=policy.SMTPUTF8 if international_ids else policy.SMTP)
+        headers["Message-ID"] = identifier
+        headers["From"] = "Sender <sender@example.com>"
+        headers["To"] = "reader@example.com"
+        headers["Subject"] = subject
+        headers["Date"] = date
+        if references:
+            headers["References"] = references
+        if reply:
+            headers["In-Reply-To"] = reply
+        raw_headers = headers.as_bytes()
     item = FakeMessage(
-        headers.as_bytes(), structure, sections or {"1": b"Hello plain text\r\n"}, internaldate
+        raw_headers, structure, sections or {"1": b"Hello plain text\r\n"}, internaldate
     )
     if flags is not None:
         # Mutable like the flags that STORE fakes assign; absent unless chosen.
@@ -84,10 +121,13 @@ def parsed_headers(raw):
     return BytesParser(policy=policy.default).parsebytes(raw)
 
 
+@lru_cache(maxsize=100_000)
+def _internaldate_from_headers(raw):
+    return parsedate_to_datetime(str(parsed_headers(raw)["Date"])).strftime("%d-%b-%Y %H:%M:%S %z")
+
+
 def internaldate(item):
-    return item.internaldate or parsedate_to_datetime(
-        str(parsed_headers(item.headers)["Date"])
-    ).strftime("%d-%b-%Y %H:%M:%S %z")
+    return item.internaldate or _internaldate_from_headers(item.headers)
 
 
 def unquote(value):
@@ -193,13 +233,18 @@ class FakeImap:
                     '"' + payload.decode("utf-8").replace("\\", "\\\\").replace('"', '\\"') + '"'
                 )
                 self.literal = None
+            if criteria == ["ALL"] or criteria == [b"ALL"]:
+                return "OK", [b" ".join(uid.encode() for uid in self.folders[self.current])]
+            folder_items = self.folders[self.current]
+            max_folder_uid = None
             result = []
-            for uid, item in self.folders[self.current].items():
+            for uid, item in folder_items.items():
                 headers = parsed_headers(item.headers)
                 remaining = list(criteria)
                 haystacks = {}
 
                 def criterion():
+                    nonlocal max_folder_uid
                     field = remaining.pop(0)
                     if isinstance(field, bytes):
                         field = field.decode("ascii")
@@ -211,8 +256,12 @@ class FakeImap:
                     if field == "UID":
                         sequence = remaining.pop(0)
                         first, last = sequence.split(":")
-                        maximum = max(map(int, self.folders[self.current]), default=0)
-                        upper = maximum if last == "*" else int(last)
+                        if last == "*":
+                            if max_folder_uid is None:
+                                max_folder_uid = max(map(int, folder_items), default=0)
+                            upper = max_folder_uid
+                        else:
+                            upper = int(last)
                         return min(int(first), upper) <= int(uid) <= max(int(first), upper)
                     header_search = field == "HEADER"
                     if field == "HEADER":
@@ -254,38 +303,52 @@ class FakeImap:
         uid, query = args
         if "UID" in query.split() or query.startswith(("(UID ", "(UID)")):
             response = []
+            folder_items = self.folders[self.current]
+            want_size = "RFC822.SIZE" in query
+            want_idate = "INTERNALDATE" in query
+            want_flags = "FLAGS" in query
+            want_envelope = "ENVELOPE" in query
+            if want_envelope:
+                from bridge_costs import envelope_from_headers
+            want_bs = "BODYSTRUCTURE" in query
+            want_headers = "BODY.PEEK[HEADER" in query
+            header_range = (
+                re.search(r"BODY\.PEEK\[HEADER\.FIELDS .*\]<0\.(\d+)>", query)
+                if want_headers
+                else None
+            )
+            header_limit = int(header_range.group(1)) if header_range else None
+            header_tag = (
+                b" BODY[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO "
+                b"FROM TO CC SUBJECT DATE)]" + (b"<0>" if header_range else b"")
+            )
             for sequence, current_uid in enumerate(uid.split(","), start=1):
-                item = self.folders[self.current].get(current_uid)
+                item = folder_items.get(current_uid)
                 if item is None:
                     continue
-                metadata = f"{sequence} (UID {current_uid}".encode()
-                if "RFC822.SIZE" in query:
+                parts = [f"{sequence} (UID {current_uid}".encode()]
+                if want_size:
                     size = len(item.headers) + sum(map(len, item.sections.values()))
-                    metadata += b" RFC822.SIZE " + str(size).encode()
-                if "INTERNALDATE" in query:
-                    metadata += b' INTERNALDATE "' + internaldate(item).encode() + b'"'
-                if "FLAGS" in query:
-                    flags = sorted(getattr(item, "flags", ()))
-                    metadata += b" FLAGS (" + " ".join(flags).encode() + b")"
-                if "ENVELOPE" in query:
-                    from bridge_costs import envelope_from_headers
-
-                    metadata += b" ENVELOPE " + envelope_from_headers(item.headers)
-                if "BODYSTRUCTURE" in query:
-                    metadata += b" BODYSTRUCTURE " + item.structure
-                if "BODY.PEEK[HEADER" in query:
-                    raw_headers = item.headers
-                    header_range = re.search(r"BODY\.PEEK\[HEADER\.FIELDS .*\]<0\.(\d+)>", query)
-                    if header_range:
-                        raw_headers = raw_headers[: int(header_range.group(1))]
-                    metadata += b" BODY[HEADER.FIELDS (MESSAGE-ID REFERENCES IN-REPLY-TO "
-                    metadata += b"FROM TO CC SUBJECT DATE)]"
-                    if header_range:
-                        metadata += b"<0>"
-                    metadata += b" {" + str(len(raw_headers)).encode() + b"}"
-                    response.extend([(metadata, raw_headers), b")"])
+                    parts.append(b" RFC822.SIZE " + str(size).encode())
+                if want_idate:
+                    parts.append(b' INTERNALDATE "' + internaldate(item).encode() + b'"')
+                if want_flags:
+                    fl = getattr(item, "flags", ())
+                    fl_str = next(iter(fl)) if len(fl) == 1 else " ".join(sorted(fl)) if fl else ""
+                    parts.append(b" FLAGS (" + fl_str.encode() + b")")
+                if want_envelope:
+                    parts.append(b" ENVELOPE " + envelope_from_headers(item.headers))
+                if want_bs:
+                    parts.append(b" BODYSTRUCTURE " + item.structure)
+                if want_headers:
+                    raw_headers = (
+                        item.headers[:header_limit] if header_limit is not None else item.headers
+                    )
+                    parts.append(header_tag + b" {" + str(len(raw_headers)).encode() + b"}")
+                    response.extend([(b"".join(parts), raw_headers), b")"])
                 else:
-                    response.append(metadata + b")")
+                    parts.append(b")")
+                    response.append(b"".join(parts))
             return "OK", response
         item = self.folders[self.current][uid]
         if query == "(BODYSTRUCTURE)":
@@ -885,3 +948,99 @@ def test_logout_failure_does_not_expose_server_details(settings, caplog):
     fake.logout = bad_logout
     assert client(settings, fake).search_mail()["messages"] == []
     assert "test-password-secret" not in caplog.text
+
+
+def test_fast_header_parser_matches_bytes_parser_on_malformed_and_fuzz_inputs():
+    reference = BytesParser(policy=policy.default)
+    edge_cases = [
+        b"",
+        b"\r\n",
+        b"\r\n\r\n",
+        b"Subject: hi",
+        b"Subject: hi\r\n",
+        b"Subject: hi\r\n\r\n",
+        b"Subject: hi\r\n\r\n\r\n",
+        b"Subject: hi\r\n\r\nbody line\r\n",
+        b"From sender@example.test Mon Jan 1 00:00:00 2026\r\nSubject: ok\r\n\r\n",
+        b"From : hi\r\nSubject: ok\r\n\r\n",
+        b"X Bad: 1\r\nSubject: hidden\r\n\r\n",
+        b"X\tBad: 1\r\nSubject: hidden\r\n\r\n",
+        b"X\x00Bad: 1\r\nSubject: hidden\r\n\r\n",
+        b"X\x1fBad: 1\r\nSubject: hidden\r\n\r\n",
+        b"X\x7fBad: 1\r\nSubject: hidden\r\n\r\n",
+        b" Subject: leading-space\r\nTo: a@example.test\r\n\r\n",
+        b": missing-name\r\nSubject: ok\r\n\r\n",
+        b"NoColon\r\nSubject: hidden\r\n\r\n",
+        b"Subject: one\r\n folded\r\n\r\n",
+        b"Subject: one\r\n\tfolded\r\n\r\n",
+        b"Subject: lf-only\nTo: a@example.test\n\n",
+        b"Subject: cr-only\rTo: a@example.test\r\r",
+        b"Subject: bare\rcr\r\n\r\n",
+        b"Subject: caf\xc3\xa9\r\n\r\n",
+        b"Subject: " + b"x" * 1024 + b"\r\n\r\n",
+        b'Content-Type: multipart/mixed; boundary="abc"\r\n\r\n',
+        b"Content-Type: message/rfc822\r\n\r\n",
+    ]
+    rng = random.Random(20261130)
+    alphabet = [code for code in range(0x21, 0x7F) if code != ord(":")]
+    for _ in range(1500):
+        kind = rng.randrange(10)
+        if kind == 0:
+            edge_cases.append(bytes(rng.randrange(256) for _ in range(rng.randrange(0, 64))))
+            continue
+        lines = []
+        for _ in range(rng.randrange(0, 7)):
+            line_kind = rng.randrange(10)
+            if line_kind == 0:
+                lines.append(b"From " + rng.choice([b"a@example.test 00:00", b": hi", b"user"]))
+            elif line_kind == 1:
+                bad = rng.choice(
+                    [b" ", b"\t", b"\x00", b"\x01", b"\x1f", b"\x7f", b"\x80", b"\xff"]
+                )
+                lines.append(b"X" + bad + b"Hdr: value")
+            elif line_kind == 2:
+                lines.append(rng.choice([b" ", b"\t"]) + b"continued: value")
+            elif line_kind == 3:
+                lines.append(b"NoColonLine")
+            elif line_kind == 4:
+                lines.append(b": empty-field-name")
+            elif line_kind == 5:
+                lines.append(
+                    rng.choice(
+                        [
+                            b'Content-Type: multipart/mixed; boundary="b"',
+                            b"Content-Type: message/rfc822",
+                            b"Content-Type: text/plain",
+                        ]
+                    )
+                )
+            elif line_kind == 6:
+                val = rng.choice([b"", b"   ", b"\t", b"a" * 512, b"\x00\x0b\x0cvalue"])
+                lines.append(rng.choice([b"Subject", b"X-Test", b"From", b"Date"]) + b":" + val)
+            elif line_kind == 7:
+                lines.append(b"Subject: caf\xc3\xa9 \xff")
+            else:
+                name = bytes(rng.choice(alphabet) for _ in range(rng.randrange(1, 10)))
+                sep = rng.choice([b": ", b":", b":\t", b":   "])
+                val = bytes(rng.choice(range(0x20, 0x7F)) for _ in range(rng.randrange(0, 24)))
+                lines.append(name + sep + val)
+        eol = rng.choice([b"\r\n", b"\n", b"\r"])
+        tail = rng.choice(
+            [b"", b"\r\n", b"\r\n\r\n", b"\r\n\r\n\r\n", b"\n\n", b"\r\n\r\nbody", b"\r\r"]
+        )
+        edge_cases.append(eol.join(lines) + tail)
+
+    for raw in edge_cases:
+        fast = _parse_header_bytes(raw)
+        expected = reference.parsebytes(raw)
+        assert list(fast.raw_items()) == list(expected.raw_items()), raw
+        assert [(k, str(v)) for k, v in fast.items()] == [
+            (k, str(v)) for k, v in expected.items()
+        ], raw
+        assert [type(d) for d in fast.defects] == [type(d) for d in expected.defects], raw
+        assert fast.get_unixfrom() == expected.get_unixfrom(), raw
+        fast_payload, expected_payload = fast.get_payload(), expected.get_payload()
+        if isinstance(fast_payload, str) and isinstance(expected_payload, str):
+            assert fast_payload == expected_payload, raw
+        else:
+            assert type(fast_payload) is type(expected_payload), raw

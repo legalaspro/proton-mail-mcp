@@ -16,11 +16,16 @@ class CondstoreMixin:
         self.highest_modseq = {}
         self.message_modseq = {}
         self._observed_rows = {}
+        self._last_condstore_key = None
         super().__init__(*args, **kwargs)
         if "CONDSTORE" not in self.capabilities:
             self.capabilities.append("CONDSTORE")
 
     def sync(self):
+        default_members = getattr(self.members, "__func__", None) is BridgeSim.members
+        state_key = self._sync_state_key() if default_members else None
+        if state_key is not None and state_key == self._last_condstore_key:
+            return
         super().sync()
         for folder, mapping in self.uidmap.items():
             previous = self._observed_rows.setdefault(folder, {})
@@ -29,7 +34,9 @@ class CondstoreMixin:
             current = {}
             for uid, pid in mapping.items():
                 message = self.messages[pid]
-                signature = (pid, message.headers, tuple(sorted(message.flags)))
+                flags = message.flags
+                flag_key = tuple(flags) if len(flags) <= 1 else tuple(sorted(flags))
+                signature = (pid, message.headers, flag_key)
                 current[uid] = signature
                 if previous.get(uid) != signature:
                     self.highest_modseq[folder] += 1
@@ -39,6 +46,7 @@ class CondstoreMixin:
             self._observed_rows[folder] = current
             for uid in set(sequences) - set(current):
                 del sequences[uid]
+        self._last_condstore_key = state_key
 
     def handle(self, tag, op, uid_op, words, session, command):
         with self.lock:
