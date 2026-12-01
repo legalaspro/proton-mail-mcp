@@ -507,6 +507,9 @@ def test_message_links_open_from_the_keyboard_with_a_visible_focus(tmp_path):
 CONFIRM = """
 // The formatted link's text and title claim bank.example; it goes to evil.example.
 t.check("titles", [formatted.title, formatted.querySelector("span").getAttribute("title")]);
+// A real click focuses the link before firing click; synthetic .click() does not, and Chrome
+// blocks .focus() inside an unfocused iframe under focus-without-user-activation.
+formatted.focus();
 formatted.click();
 const panel = panelOf(formatted);
 await t.waitFor(() => t.visible(panel), "the formatted link confirmation");

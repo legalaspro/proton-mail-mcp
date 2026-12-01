@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import imaplib
 import quopri
 import re
@@ -13,13 +14,15 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager, suppress
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from email import policy
 from email.errors import HeaderParseError
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.parser import BytesParser
+from email.policy import EmailPolicy
 from email.utils import formatdate, getaddresses, make_msgid
+from functools import lru_cache
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterator
 
@@ -43,9 +46,25 @@ MAX_MESSAGE_ID_BYTES = 4096
 # The largest draft that guarded send reads, and so the largest with attachments.
 MAX_DRAFT_BYTES = 10 * 1024 * 1024
 _ID = re.compile(r"<[^<>\s]+>")
+_CTRL_CHAR = re.compile(r"[\x00-\x1f\x7f]")
+_ASCII_ANGLE_MSGID = re.compile(r"<[\x21\x23-\x26\x2a\x2b\x2d-\x3a\x3d\x3f-\x7e]+>")
+_MSGID_SHAPE = re.compile(r"<[^<>]+>|[^<>]+")
+_BARE_RFC_MSGID = re.compile(r"[^<>\s@]+@[^<>\s@]+")
 _IMAP_QUOTED = re.compile(rb'([^"\\]*(?:\\.[^"\\]*)*)"', re.DOTALL)
 _IMAP_SPACE = re.compile(rb"[ \r\n\t]*")
 _IMAP_ATOM = re.compile(rb"[^ ()\r\n\t]*")
+_IMAP_SCAN = re.compile(
+    rb"[ \r\n\t]*(?:"
+    rb'"([^"\\]*)"|'
+    rb'([^ ()\r\n\t"{][^ ()\r\n\t]*)|'
+    rb"(\()|"
+    rb"(\))|"
+    rb'("|\{)'
+    rb")",
+    re.DOTALL,
+)
+_RECORD_START = re.compile(rb"\s*\d+\s+")
+_BODY_SECTION_END = re.compile(rb"](?:<\d+>)?$")
 _IMAP_ESCAPE = re.compile(
     rb"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3}|.)", re.DOTALL
 )
@@ -61,6 +80,125 @@ _IMAP_ESCAPES = {
     b"v": b"\v",
 }
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MONTH_MAP = {month.encode("ascii"): index + 1 for index, month in enumerate(_MONTHS)}
+_INTERNALDATE_RE = re.compile(
+    rb"(?P<day>[ 0123][0-9])-(?P<mon>[A-Z][a-z][a-z])-(?P<year>[0-9]{4}) "
+    rb"(?P<hour>[0-9]{2}):(?P<min>[0-9]{2}):(?P<sec>[0-9]{2}) "
+    rb"(?P<sign>[-+])(?P<zoneh>[0-9]{2})(?P<zonem>[0-9]{2})"
+)
+_REAL_THREADING = threading
+_REAL_TIMER = threading.Timer
+_REAL_MONOTONIC = time.monotonic
+
+
+@lru_cache(maxsize=4096)
+def _cached_header_fetch_parse(name: str, value: str) -> Any:
+    return policy.default.header_fetch_parse(name, value)
+
+
+class _CachedHeaderPolicy(EmailPolicy):
+    """Bound header parsing for repeated short header values without mutating stdlib globals."""
+
+    def header_fetch_parse(self, name: str, value: Any) -> Any:
+        if type(value) is str and len(value) <= 256:
+            return _cached_header_fetch_parse(name, value)
+        return super().header_fetch_parse(name, value)
+
+
+_HEADER_POLICY = _CachedHeaderPolicy()
+_HEADER_BYTES_PARSER = BytesParser(policy=_HEADER_POLICY)
+_HEADER_FIELD_NAME_RE = re.compile(r"[\x21-\x39\x3b-\x7e]+")
+
+
+def _parse_header_bytes(raw: bytes) -> EmailMessage:
+    """Fast-path unfolded ASCII CRLF header blocks; fall back to BytesParser otherwise."""
+    if raw.isascii() and b"\n " not in raw and b"\n\t" not in raw and b"\r\r" not in raw:
+        text = raw.decode("ascii")
+        lines = text.split("\r\n")
+        hdrs: list[tuple[str, str]] = []
+        ok = True
+        fullmatch = _HEADER_FIELD_NAME_RE.fullmatch
+        nlines = len(lines)
+        for idx, line in enumerate(lines):
+            if not line:
+                # Only match empty-body endings: trailing CRLF or CRLF+CRLF header terminator.
+                if not (idx + 1 == nlines or (idx + 2 == nlines and lines[idx + 1] == "")):
+                    ok = False
+                break
+            if "\n" in line or "\r" in line:
+                ok = False
+                break
+            colon = line.find(":")
+            if colon <= 0:
+                ok = False
+                break
+            name = line[:colon]
+            if fullmatch(name) is None or name.lower() == "content-type":
+                ok = False
+                break
+            hdrs.append((name, line[colon + 1 :].lstrip(" \t")))
+        if ok:
+            msg = EmailMessage(policy=_HEADER_POLICY)
+            msg._headers = hdrs
+            msg._payload = ""
+            return msg
+    return _HEADER_BYTES_PARSER.parsebytes(raw)
+
+
+class _WatchdogScheduler:
+    """Single daemon thread for command watchdogs, avoiding per-command OS thread spawns."""
+
+    def __init__(self) -> None:
+        self._cond = _REAL_THREADING.Condition()
+        self._heap: list[tuple[float, int, list[Callable[[], None] | None]]] = []
+        self._seq = 0
+        self._started = False
+
+    def _run(self) -> None:
+        while True:
+            callback = None
+            with self._cond:
+                while True:
+                    # Drop cancelled entries at the head of the heap.
+                    while self._heap and self._heap[0][2][0] is None:
+                        heapq.heappop(self._heap)
+                    if not self._heap:
+                        self._cond.wait()
+                        continue
+                    wait = self._heap[0][0] - _REAL_MONOTONIC()
+                    if wait <= 0:
+                        _, _, box = heapq.heappop(self._heap)
+                        callback = box[0]
+                        box[0] = None
+                        break
+                    self._cond.wait(wait)
+            if callback is not None:
+                with suppress(Exception):
+                    callback()
+
+    def arm(self, timeout: float, callback: Callable[[], None]) -> list[Callable[[], None] | None]:
+        box: list[Callable[[], None] | None] = [callback]
+        deadline = _REAL_MONOTONIC() + max(0.0, timeout)
+        with self._cond:
+            if not self._started:
+                self._started = True
+                worker = _REAL_THREADING.Thread(
+                    target=self._run, name="pmm-imap-watchdog", daemon=True
+                )
+                worker.start()
+            # Keep cancelled entries from accumulating under rapid commands.
+            if len(self._heap) >= 256:
+                self._heap = [entry for entry in self._heap if entry[2][0] is not None]
+                heapq.heapify(self._heap)
+            self._seq += 1
+            prev_head = self._heap[0][0] if self._heap else None
+            heapq.heappush(self._heap, (deadline, self._seq, box))
+            if prev_head is None or deadline < prev_head:
+                self._cond.notify()
+        return box
+
+
+_WATCHDOG = _WatchdogScheduler()
 
 
 class MailError(RuntimeError):
@@ -212,12 +350,16 @@ class _Deadline:
                             sock.shutdown(socket.SHUT_RDWR)
 
         timer = None
+        watchdog_box = None
         if getattr(connection, "sock", None) is not None:
             # A peer can keep a buffered read alive by trickling bytes faster
             # than the socket timeout. Bound the whole command as well.
-            timer = threading.Timer(timeout, interrupt)
-            timer.daemon = True
-            timer.start()
+            if threading is _REAL_THREADING and threading.Timer is _REAL_TIMER:
+                watchdog_box = _WATCHDOG.arm(timeout, interrupt)
+            else:
+                timer = threading.Timer(timeout, interrupt)
+                timer.daemon = True
+                timer.start()
         try:
             try:
                 yield
@@ -239,7 +381,9 @@ class _Deadline:
             self._guard_state.connection = previous
             with lock:
                 active = False
-            if timer is not None:
+            if watchdog_box is not None:
+                watchdog_box[0] = None
+            elif timer is not None:
                 timer.cancel()
 
 
@@ -295,11 +439,27 @@ class _DeadlineIMAP4(imaplib.IMAP4):
             self._on_connect(self)
 
     def read(self, size: int) -> bytes:
-        with self._call_deadline.guard(self):
+        deadline = self._call_deadline
+        if getattr(deadline._guard_state, "connection", None) is self:
+            if time.monotonic() >= deadline.io_end:
+                raise CallDeadlineExceeded("Mailbox call deadline reached")
+            data = super().read(size)
+            if time.monotonic() >= deadline.io_end:
+                raise CallDeadlineExceeded("Mailbox call deadline reached")
+            return data
+        with deadline.guard(self):
             return super().read(size)
 
     def readline(self) -> bytes:
-        with self._call_deadline.guard(self):
+        deadline = self._call_deadline
+        if getattr(deadline._guard_state, "connection", None) is self:
+            if time.monotonic() >= deadline.io_end:
+                raise CallDeadlineExceeded("Mailbox call deadline reached")
+            line = super().readline()
+            if time.monotonic() >= deadline.io_end:
+                raise CallDeadlineExceeded("Mailbox call deadline reached")
+            return line
+        with deadline.guard(self):
             return super().readline()
 
     def starttls(self, ssl_context: Any = None) -> Any:
@@ -338,7 +498,7 @@ class _TimedConnection:
 
 
 def _quote(value: str) -> bytes:
-    if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if not isinstance(value, str) or _CTRL_CHAR.search(value) is not None:
         raise MailValidationError(
             "Mail search and header values must contain no control characters"
         )
@@ -430,35 +590,55 @@ def _literal(data: list[Any]) -> bytes:
     raise MailError("Mailbox returned an incomplete message")
 
 
+@lru_cache(maxsize=4096)
+def _parse_internaldate_cached(value: bytes) -> tuple[float, str] | None:
+    match = _INTERNALDATE_RE.fullmatch(value)
+    if match is None:
+        return None
+    mon = _MONTH_MAP.get(match.group("mon"))
+    if mon is None:
+        return None
+    zoneh = int(match.group("zoneh"))
+    zonem = int(match.group("zonem"))
+    if zoneh > 23 or zonem > 59:
+        return None
+    try:
+        year = int(match.group("year"))
+        day = int(match.group("day"))
+        offset = timedelta(hours=zoneh, minutes=zonem)
+        if match.group("sign") == b"-":
+            offset = -offset
+        stamp = datetime(
+            year,
+            mon,
+            day,
+            int(match.group("hour")),
+            int(match.group("min")),
+            int(match.group("sec")),
+            tzinfo=timezone(offset),
+        ).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return stamp, f"{year:04d}-{mon:02d}-{day:02d}"
+
+
+def _parse_internaldate(value: Any) -> tuple[float, str] | None:
+    """Return (timestamp, YYYY-MM-DD) for a valid INTERNALDATE, or None."""
+    if not isinstance(value, bytes) or len(value) > 64:
+        return None
+    return _parse_internaldate_cached(value)
+
+
 def _internaldate(value: Any) -> float | None:
     """Return a locale-independent sort key, or unknown for a malformed date."""
-    if not isinstance(value, bytes):
-        return None
-    raw = b'INTERNALDATE "' + value + b'"'
-    try:
-        parsed = imaplib.Internaldate2tuple(raw)
-        match = imaplib.InternalDate.fullmatch(raw)
-        if parsed is None or match is None:
-            return None
-        # Internaldate2tuple normalizes out-of-range fields. Reject those rather
-        # than assigning an invalid date a plausible but incorrect sort key.
-        datetime(
-            int(match["year"]),
-            _MONTHS.index(match["mon"].decode("ascii")) + 1,
-            int(match["day"]),
-            int(match["hour"]),
-            int(match["min"]),
-            int(match["sec"]),
-        )
-        if int(match["zoneh"]) > 23 or int(match["zonem"]) > 59:
-            return None
-        return time.mktime(parsed)
-    except (KeyError, ValueError, OverflowError, OSError):
-        return None
+    parsed = _parse_internaldate(value)
+    return None if parsed is None else parsed[0]
 
 
 class _ImapValues:
     """Parse IMAP values, including quoted strings and literal strings."""
+
+    __slots__ = ("raw", "position")
 
     def __init__(self, raw: bytes):
         self.raw = raw
@@ -466,49 +646,294 @@ class _ImapValues:
 
     def value(self) -> Any:
         raw = self.raw
-        self.position = _IMAP_SPACE.match(raw, self.position).end()
-        if self.position >= len(raw):
+        pos = self.position
+        scan = _IMAP_SCAN.match
+        match = scan(raw, pos)
+        if match is None:
+            self.position = len(raw)
             raise MailError("Mailbox returned invalid message metadata")
-        char = raw[self.position]
-        self.position += 1
-        if char == ord("("):
-            values = []
-            while True:
-                self.position = _IMAP_SPACE.match(raw, self.position).end()
-                if self.position >= len(raw):
-                    raise MailError("Mailbox returned invalid message metadata")
-                if raw[self.position] == ord(")"):
-                    self.position += 1
-                    return values
-                values.append(self.value())
-        if char == ord('"'):
-            match = _IMAP_QUOTED.match(raw, self.position)
-            if match is None:
-                raise MailError("Mailbox returned invalid message metadata")
+        kind = match.lastindex
+        if kind == 1:
             self.position = match.end()
-            value = match.group(1)
+            return match.group(1)
+        if kind == 2:
+            self.position = match.end()
+            token = match.group(2)
+            if token == b"NIL" or (len(token) == 3 and token.upper() == b"NIL"):
+                return None
+            return token
+        if kind == 3:
+            pos = match.end()
+            cur: list[Any] = []
+            stack: list[list[Any]] = []
+            while True:
+                match = scan(raw, pos)
+                if match is None:
+                    self.position = len(raw)
+                    raise MailError("Mailbox returned invalid message metadata")
+                kind = match.lastindex
+                if kind == 1:
+                    pos = match.end()
+                    cur.append(match.group(1))
+                elif kind == 2:
+                    pos = match.end()
+                    token = match.group(2)
+                    if token == b"NIL" or (len(token) == 3 and token.upper() == b"NIL"):
+                        cur.append(None)
+                    else:
+                        cur.append(token)
+                elif kind == 3:
+                    pos = match.end()
+                    nxt: list[Any] = []
+                    cur.append(nxt)
+                    stack.append(cur)
+                    cur = nxt
+                elif kind == 4:
+                    pos = match.end()
+                    if not stack:
+                        self.position = pos
+                        return cur
+                    cur = stack.pop()
+                else:
+                    ch = match.group(5)
+                    pos = match.end()
+                    if ch == b'"':
+                        qmatch = _IMAP_QUOTED.match(raw, pos)
+                        if qmatch is None:
+                            self.position = pos
+                            raise MailError("Mailbox returned invalid message metadata")
+                        pos = qmatch.end()
+                        value = qmatch.group(1)
+                        # Gluon uses Go quoting. Preserve escaped controls and Unicode so
+                        # sender/identity validation sees the original, potentially unsafe value.
+                        if b"\\" in value:
+                            value = _IMAP_ESCAPE.sub(_imap_unescape, value)
+                        cur.append(value)
+                    else:
+                        end = raw.find(b"}", pos)
+                        if end < 0:
+                            self.position = pos
+                            raise MailError("Mailbox returned invalid message metadata")
+                        length = int(raw[pos:end].rstrip(b"+"))
+                        start = end + 1
+                        if raw[start : start + 2] != b"\r\n":
+                            self.position = pos
+                            raise MailError("Mailbox returned invalid message metadata")
+                        start += 2
+                        pos = start + length
+                        if pos > len(raw):
+                            self.position = pos
+                            raise MailError("Mailbox returned invalid message metadata")
+                        cur.append(raw[start:pos])
+        if kind == 4:
+            pos = match.end()
+            end = _IMAP_ATOM.match(raw, pos).end()
+            self.position = end
+            return raw[pos - 1 : end]
+        ch = match.group(5)
+        pos = match.end()
+        if ch == b'"':
+            qmatch = _IMAP_QUOTED.match(raw, pos)
+            if qmatch is None:
+                self.position = pos
+                raise MailError("Mailbox returned invalid message metadata")
+            self.position = qmatch.end()
+            value = qmatch.group(1)
             if b"\\" not in value:
                 return value
-            # Gluon uses Go quoting. Preserve escaped controls and Unicode so
-            # sender/identity validation sees the original, potentially unsafe value.
             return _IMAP_ESCAPE.sub(_imap_unescape, value)
-        if char == ord("{"):
-            end = raw.find(b"}", self.position)
-            if end < 0:
-                raise MailError("Mailbox returned invalid message metadata")
-            length = int(raw[self.position : end].rstrip(b"+"))
-            start = end + 1
-            if raw[start : start + 2] != b"\r\n":
-                raise MailError("Mailbox returned invalid message metadata")
-            start += 2
-            self.position = start + length
-            if self.position > len(raw):
-                raise MailError("Mailbox returned invalid message metadata")
-            return raw[start : self.position]
-        start = self.position - 1
-        self.position = _IMAP_ATOM.match(raw, self.position).end()
-        token = raw[start : self.position]
-        return None if token.upper() == b"NIL" else token
+        end = raw.find(b"}", pos)
+        if end < 0:
+            self.position = pos
+            raise MailError("Mailbox returned invalid message metadata")
+        length = int(raw[pos:end].rstrip(b"+"))
+        start = end + 1
+        if raw[start : start + 2] != b"\r\n":
+            self.position = pos
+            raise MailError("Mailbox returned invalid message metadata")
+        start += 2
+        self.position = start + length
+        if self.position > len(raw):
+            raise MailError("Mailbox returned invalid message metadata")
+        return raw[start : self.position]
+
+
+_FAST_ADDR_LIST_PAT = rb"(?:NIL|\(\([^()\\]*(?:\)\s*\([^()\\]*)*\)\))"
+_FAST_FETCH_OUTER = re.compile(rb"^\s*\d+\s+\((.*)\)\s*$", re.DOTALL)
+_FAST_FETCH_FIELD = re.compile(
+    rb"[ \r\n\t]*(?:"
+    rb"UID (\d+)|"
+    rb"RFC822\.SIZE (\d+)|"
+    rb'INTERNALDATE "([^"\\]*)"|'
+    rb'FLAGS \(([^()"]*)\)|'
+    rb"MODSEQ \(\d+\)|"
+    rb'ENVELOPE \((?:NIL|"([^"\\]*)") (?:NIL|"([^"\\]*)") '
+    rb"(" + _FAST_ADDR_LIST_PAT + rb") "
+    rb"(" + _FAST_ADDR_LIST_PAT + rb") "
+    rb"(" + _FAST_ADDR_LIST_PAT + rb") "
+    rb"(" + _FAST_ADDR_LIST_PAT + rb") "
+    rb"(" + _FAST_ADDR_LIST_PAT + rb") "
+    rb"(" + _FAST_ADDR_LIST_PAT + rb") "
+    rb'(?:NIL|"([^"\\]*)") (?:NIL|"([^"\\]*)")\)'
+    rb")",
+    re.DOTALL,
+)
+
+
+@lru_cache(maxsize=4096)
+def _cached_envelope_addr_list(raw: bytes) -> tuple[tuple[Any, ...], ...] | None:
+    if raw == b"NIL":
+        return None
+    parsed = _ImapValues(raw).value()
+    if not isinstance(parsed, list):
+        return None
+    return tuple(tuple(entry) if isinstance(entry, list) else (entry,) for entry in parsed)
+
+
+def _decode_envelope_addr_list(raw: bytes) -> Any:
+    if raw == b"NIL":
+        return None
+    if len(raw) <= 256:
+        cached = _cached_envelope_addr_list(raw)
+        if cached is not None:
+            return [list(entry) for entry in cached]
+    return _ImapValues(raw).value()
+
+
+_FAST_HEADER_PREFIX_RE = re.compile(
+    rb"^\s*\d+\s+\((.*?)\s*(BODY\[HEADER[^\]]*\](?:<\d+>)?)\s+\{(\d+)\+?\}\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+_FAST_BS_FIELD = re.compile(
+    rb'[ \r\n\t]*BODYSTRUCTURE (\((?:[^()"\\]|"[^"\\]*"|\((?:[^()"\\]|"[^"\\]*")*\))*\))',
+    re.DOTALL,
+)
+
+
+def _copy_nested(value: Any) -> Any:
+    if isinstance(value, tuple):
+        return [_copy_nested(item) for item in value]
+    return value
+
+
+def _freeze_nested(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_freeze_nested(item) for item in value)
+    return value
+
+
+@lru_cache(maxsize=512)
+def _cached_bodystructure(raw: bytes) -> Any:
+    parsed = _ImapValues(raw).value()
+    if not isinstance(parsed, list):
+        return None
+    return _freeze_nested(parsed)
+
+
+def _fast_parse_header_prefix(prefix: bytes, literal: bytes) -> dict[str, Any] | None:
+    """Fast-path a single (prefix, header_literal) pair when followed by b')'."""
+    match = _FAST_HEADER_PREFIX_RE.match(prefix)
+    if match is None:
+        return None
+    if int(match.group(3)) != len(literal):
+        return None
+    inner = match.group(1)
+    if b"{" in inner:
+        return None
+    pos = 0
+    end = len(inner)
+    items: dict[str, Any] = {}
+    match_field = _FAST_FETCH_FIELD.match
+    match_bs = _FAST_BS_FIELD.match
+    while pos < end:
+        fmatch = match_field(inner, pos)
+        if fmatch is not None:
+            pos = fmatch.end()
+            if fmatch.group(1) is not None:
+                items["UID"] = fmatch.group(1)
+            elif fmatch.group(2) is not None:
+                items["RFC822.SIZE"] = fmatch.group(2)
+            elif fmatch.group(3) is not None:
+                items["INTERNALDATE"] = fmatch.group(3)
+            elif fmatch.group(4) is not None:
+                raw_flags = fmatch.group(4)
+                items["FLAGS"] = raw_flags.split() if raw_flags.strip() else []
+            elif fmatch.group(7) is not None:
+                items["ENVELOPE"] = [
+                    fmatch.group(5),
+                    fmatch.group(6),
+                    _decode_envelope_addr_list(fmatch.group(7)),
+                    _decode_envelope_addr_list(fmatch.group(8)),
+                    _decode_envelope_addr_list(fmatch.group(9)),
+                    _decode_envelope_addr_list(fmatch.group(10)),
+                    _decode_envelope_addr_list(fmatch.group(11)),
+                    _decode_envelope_addr_list(fmatch.group(12)),
+                    fmatch.group(13),
+                    fmatch.group(14),
+                ]
+            continue
+        bsmatch = match_bs(inner, pos)
+        if bsmatch is not None:
+            pos = bsmatch.end()
+            raw_bs = bsmatch.group(1)
+            if len(raw_bs) <= 512:
+                frozen = _cached_bodystructure(raw_bs)
+                if frozen is None:
+                    return None
+                items["BODYSTRUCTURE"] = _copy_nested(frozen)
+            else:
+                items["BODYSTRUCTURE"] = _ImapValues(raw_bs).value()
+            continue
+        if not inner[pos:].strip():
+            break
+        return None
+    items["BODY[HEADER]"] = literal
+    return items
+
+
+def _fast_parse_fetch_line(line: bytes) -> dict[str, Any] | None:
+    """Fast-path literal-free, escape-free FETCH lines; returns None to fall back."""
+    if b"{" in line or b"BODY" in line or b"body" in line:
+        return None
+    outer = _FAST_FETCH_OUTER.match(line)
+    if outer is None:
+        return None
+    inner = outer.group(1)
+    pos = 0
+    end = len(inner)
+    items: dict[str, Any] = {}
+    match_field = _FAST_FETCH_FIELD.match
+    decode_addr = _decode_envelope_addr_list
+    while pos < end:
+        match = match_field(inner, pos)
+        if match is None:
+            if not inner[pos:].strip():
+                break
+            return None
+        pos = match.end()
+        g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13 = match.groups()
+        if g0 is not None:
+            items["UID"] = g0
+        elif g1 is not None:
+            items["RFC822.SIZE"] = g1
+        elif g2 is not None:
+            items["INTERNALDATE"] = g2
+        elif g3 is not None:
+            items["FLAGS"] = g3.split() if g3.strip() else []
+        elif g6 is not None:
+            items["ENVELOPE"] = [
+                g4,
+                g5,
+                None if g6 == b"NIL" else decode_addr(g6),
+                None if g7 == b"NIL" else decode_addr(g7),
+                None if g8 == b"NIL" else decode_addr(g8),
+                None if g9 == b"NIL" else decode_addr(g9),
+                None if g10 == b"NIL" else decode_addr(g10),
+                None if g11 == b"NIL" else decode_addr(g11),
+                g12,
+                g13,
+            ]
+    return items
 
 
 def _structure(data: list[Any]) -> list[Any]:
@@ -679,6 +1104,8 @@ def _text_body(
 
 
 def _ids(value: str) -> list[str]:
+    if not value:
+        return []
     # A single field may omit brackets; References may still contain a list.
     try:
         return [_message_id(value)]
@@ -696,6 +1123,8 @@ def _ids(value: str) -> list[str]:
 def _message_id(value: str) -> str:
     if not isinstance(value, str):
         raise MailValidationError("Message-ID must be text")
+    if len(value) <= MAX_MESSAGE_ID_BYTES and _ASCII_ANGLE_MSGID.fullmatch(value) is not None:
+        return value
     try:
         size = len(value.encode("utf-8"))
     except UnicodeEncodeError:
@@ -707,7 +1136,7 @@ def _message_id(value: str) -> str:
             char.isspace() or char in "\"'(),;" or unicodedata.category(char) in {"Cc", "Cf", "Cs"}
             for char in value
         )
-        or not re.fullmatch(r"<[^<>]+>|[^<>]+", value)
+        or not _MSGID_SHAPE.fullmatch(value)
     ):
         raise MailValidationError("Message-ID must be one bounded, control-free token")
     if size > MAX_MESSAGE_ID_BYTES:
@@ -715,7 +1144,7 @@ def _message_id(value: str) -> str:
     _quote(value)
     # Retain the existing bare RFC alias. Opaque provider IDs are already exact
     # identities and must never gain brackets, change case, or lose characters.
-    if size + 2 <= MAX_MESSAGE_ID_BYTES and re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", value):
+    if size + 2 <= MAX_MESSAGE_ID_BYTES and _BARE_RFC_MSGID.fullmatch(value):
         value = "<" + value + ">"
     return value
 
@@ -723,6 +1152,26 @@ def _message_id(value: str) -> str:
 def _message_id_search(value: str) -> str:
     """HEADER search is a substring prefilter; callers compare exact identities."""
     return value[1:-1] if value.startswith("<") and value.endswith(">") else value
+
+
+def _plain_header_text(headers: EmailMessage, name: str) -> str:
+    """Return an unstructured header's text, skipping MIME decoding for plain ASCII."""
+    if hasattr(headers, "raw_items"):
+        target = name.lower()
+        for field, raw_value in headers.raw_items():
+            if field.lower() == target:
+                if (
+                    type(raw_value) is str
+                    and raw_value.isascii()
+                    and "=?" not in raw_value
+                    and "\r" not in raw_value
+                    and "\n" not in raw_value
+                ):
+                    return raw_value
+                break
+        else:
+            return ""
+    return str(headers.get(name, ""))
 
 
 def _raw_header_value(headers: EmailMessage) -> str:
@@ -1352,7 +1801,7 @@ class MailClient:
 
     @classmethod
     def _headers(cls, connection: Any, uid: str) -> EmailMessage:
-        headers = BytesParser(policy=policy.default).parsebytes(cls._raw_headers(connection, uid))
+        headers = _parse_header_bytes(cls._raw_headers(connection, uid))
         selection = getattr(connection, "_search_selection", None)
         if selection is not None:
             connection._search_index.observe(*selection, {uid: {"headers": headers}})
@@ -1412,53 +1861,16 @@ class MailClient:
             partial = f"<0.{header_max_bytes}>" if header_max_bytes is not None else ""
             fields.append("BODY.PEEK[HEADER.FIELDS (" + names + ")]" + partial)
         data = _checked(connection.uid("FETCH", ",".join(uids), "(" + " ".join(fields) + ")"))
-        # imaplib splits a response around each literal. Reassemble protocol values
-        # before parsing so UID/structure may occur either before or after a literal.
-        chunks = []
-        for item in data:
-            if isinstance(item, tuple):
-                chunks.append(item[0] + b"\r\n" + item[1])
-            elif isinstance(item, bytes):
-                chunks.append(item)
-        raw = b" ".join(chunks)
-        parser = _ImapValues(raw)
         result: dict[str, dict[str, Any]] = {}
         malformed_dates: set[str] = set()
         requested = set(uids)
-        record_start = re.compile(rb"\s*\d+\s+")
-        while parser.position < len(raw):
-            match = record_start.match(raw, parser.position)
-            if not match:
-                if not raw[parser.position :].strip():
-                    break
-                raise MailError("Mailbox returned invalid message metadata")
-            parser.position = match.end()
-            values = parser.value()
-            if not isinstance(values, list):
-                raise MailError("Mailbox returned invalid message metadata")
-            items: dict[str, Any] = {}
-            index = 0
-            while index + 1 < len(values):
-                key = _string(values[index]).upper()
-                index += 1
-                if key.startswith("BODY[") and "]" not in key:
-                    # HEADER.FIELDS includes its own parenthesized field list and
-                    # closing bracket, represented as separate IMAP values.
-                    while index < len(values):
-                        token = values[index]
-                        if isinstance(token, bytes) and re.search(rb"](?:<\d+>)?$", token):
-                            index += 1
-                            break
-                        index += 1
-                    if index >= len(values):
-                        raise MailError("Mailbox returned incomplete message metadata")
-                items[key] = values[index]
-                index += 1
+
+        def _apply_items(items: dict[str, Any]) -> None:
             uid = _string(items.get("UID"))
             # imaplib retains unsolicited FETCH updates received during SEARCH
             # too. Flag updates may omit UID or refer to an unrelated message.
             if uid not in requested:
-                continue
+                return
             record = result.setdefault(uid, {"structure": None})
             for key, value in items.items():
                 if key.startswith("BODY[HEADER") and isinstance(value, bytes):
@@ -1468,7 +1880,7 @@ class MailClient:
                         record["headers_truncated"] = len(value) >= header_max_bytes
                         value = value[:header_max_bytes]
                         record["headers_fetched_bytes"] = len(value)
-                    record["headers"] = BytesParser(policy=policy.default).parsebytes(value)
+                    record["headers"] = _parse_header_bytes(value)
                 elif key.startswith("BODY[]") and isinstance(value, bytes):
                     record["raw"] = value
                 elif key == "ENVELOPE":
@@ -1484,19 +1896,117 @@ class MailClient:
                 elif key == "RFC822.SIZE" and isinstance(value, bytes) and value.isdigit():
                     record["size"] = int(value)
                 elif key == "INTERNALDATE":
-                    stamp = _internaldate(value)
-                    if stamp is None:
+                    parsed_date = _parse_internaldate(value)
+                    if parsed_date is None:
                         malformed_dates.add(uid)
                     else:
-                        record["internaldate"] = stamp
-                        # IMAP SINCE/BEFORE compare the stored calendar day,
-                        # disregarding time and timezone, rather than UTC day.
-                        match = imaplib.InternalDate.fullmatch(b'INTERNALDATE "' + value + b'"')
-                        record["internaldate_day"] = "{:04d}-{:02d}-{:02d}".format(
-                            int(match["year"]),
-                            _MONTHS.index(match["mon"].decode("ascii")) + 1,
-                            int(match["day"]),
-                        )
+                        record["internaldate"], record["internaldate_day"] = parsed_date
+
+        # Fast-path literal-free batches (such as ENVELOPE/INTERNALDATE/SIZE inventories)
+        # and standard single-header-literal batches where each record is ((prefix, raw), b')').
+        parsed_fast = False
+        if (
+            not headers
+            and not bodystructure
+            and raw_bytes is None
+            and data
+            and all(isinstance(item, bytes) for item in data)
+        ):
+            fast_records: list[dict[str, Any]] = []
+            for item in data:
+                if not item.strip():
+                    continue
+                parsed_item = _fast_parse_fetch_line(item)
+                if parsed_item is None:
+                    break
+                fast_records.append(parsed_item)
+            else:
+                for parsed_item in fast_records:
+                    _apply_items(parsed_item)
+                parsed_fast = True
+        elif headers and raw_bytes is None and data:
+            fast_records = []
+            idx_data = 0
+            n_data = len(data)
+            ok_fast = True
+            while idx_data < n_data:
+                item = data[idx_data]
+                if (
+                    isinstance(item, tuple)
+                    and len(item) == 2
+                    and isinstance(item[0], bytes)
+                    and isinstance(item[1], bytes)
+                    and idx_data + 1 < n_data
+                    and isinstance(data[idx_data + 1], bytes)
+                    and data[idx_data + 1].strip() == b")"
+                ):
+                    parsed_item = _fast_parse_header_prefix(item[0], item[1])
+                    if parsed_item is None:
+                        ok_fast = False
+                        break
+                    fast_records.append(parsed_item)
+                    idx_data += 2
+                elif isinstance(item, bytes):
+                    if not item.strip():
+                        idx_data += 1
+                        continue
+                    parsed_item = _fast_parse_fetch_line(item)
+                    if parsed_item is None:
+                        ok_fast = False
+                        break
+                    fast_records.append(parsed_item)
+                    idx_data += 1
+                else:
+                    ok_fast = False
+                    break
+            if ok_fast:
+                for parsed_item in fast_records:
+                    _apply_items(parsed_item)
+                parsed_fast = True
+
+        if not parsed_fast:
+            # imaplib splits a response around each literal. Reassemble protocol values
+            # before parsing so UID/structure may occur either before or after a literal.
+            chunks = []
+            for item in data:
+                if isinstance(item, tuple):
+                    chunks.append(item[0] + b"\r\n" + item[1])
+                elif isinstance(item, bytes):
+                    chunks.append(item)
+            raw = b" ".join(chunks)
+            parser = _ImapValues(raw)
+            raw_len = len(raw)
+            record_match = _RECORD_START.match
+            while parser.position < raw_len:
+                match = record_match(raw, parser.position)
+                if not match:
+                    if not raw[parser.position :].strip():
+                        break
+                    raise MailError("Mailbox returned invalid message metadata")
+                parser.position = match.end()
+                values = parser.value()
+                if not isinstance(values, list):
+                    raise MailError("Mailbox returned invalid message metadata")
+                items: dict[str, Any] = {}
+                index = 0
+                val_len = len(values)
+                while index + 1 < val_len:
+                    key = _string(values[index]).upper()
+                    index += 1
+                    if key.startswith("BODY[") and "]" not in key:
+                        # HEADER.FIELDS includes its own parenthesized field list and
+                        # closing bracket, represented as separate IMAP values.
+                        while index < val_len:
+                            token = values[index]
+                            if isinstance(token, bytes) and _BODY_SECTION_END.search(token):
+                                index += 1
+                                break
+                            index += 1
+                        if index >= val_len:
+                            raise MailError("Mailbox returned incomplete message metadata")
+                    items[key] = values[index]
+                    index += 1
+                _apply_items(items)
         # A requested UID can have several records (for example FLAGS before or
         # after its metadata). Merge them first, then let callers treat any
         # incomplete UID like a message that disappeared during the batch.
@@ -1625,7 +2135,7 @@ class MailClient:
             "uid": uid,
             "from": str(headers.get("From", "")),
             "to": str(headers.get("To", "")),
-            "subject": str(headers.get("Subject", "")),
+            "subject": _plain_header_text(headers, "Subject"),
             "date": str(headers.get("Date", "")),
         }
 

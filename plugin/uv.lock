@@ -314,16 +314,16 @@ wheels = [
 
 [[package]]
 name = "mcp-proton-mail"
-version = "1.30.2"
+version = "1.31.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mcp" },
     { name = "pypdf" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e2/48/44ce32e97924bab92b94bc58bd63d3f7383d47001263af12ba07bef02b0b/mcp_proton_mail-1.30.2.tar.gz", hash = "sha256:9638647fd552056fc683d92cb67b44e81f6e62d05e0995e8f43195adc89d5202", size = 1638058, upload-time = "2026-11-03T09:57:00.062Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c0/6c/0510e998c7c4abf9f3db7b7b8f956acfbcfc169f2999679675b1fc78ee93/mcp_proton_mail-1.31.0.tar.gz", hash = "sha256:342d794be504c6dd08ef025d4244ea0456be134b2068c72d1aa1d8a2a1ba222e", size = 1672558, upload-time = "2026-11-06T14:50:13.873Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/33/15f979461ca77858ae8a66b38f09e0ca7ea2d87effc8dbd32724e2fba156/mcp_proton_mail-1.30.2-py3-none-any.whl", hash = "sha256:2ffdc0bfc5acf0cb81dace2d94f883bd55ea64b2e7395f16eccde2e17116ad30", size = 495562, upload-time = "2026-11-03T09:56:58.443Z" },
+    { url = "https://files.pythonhosted.org/packages/10/be/dffe4199038cc44d11af3f020e351831d1de85356bb67be746281c4a007b/mcp_proton_mail-1.31.0-py3-none-any.whl", hash = "sha256:c3115885b9f41a6e9d505b0a02a211c9a28f488a9e596b2b94050d12a12f4e22", size = 496671, upload-time = "2026-11-06T14:50:12.116Z" },
 ]
 
 [[package]]
@@ -335,7 +335,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp-proton-mail", specifier = "==1.30.2" }]
+requires-dist = [{ name = "mcp-proton-mail", specifier = "==1.31.0" }]
 
 [[package]]
 name = "pycparser"

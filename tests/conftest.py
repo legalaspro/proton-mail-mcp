@@ -30,13 +30,44 @@ def _socketpair(*args, **kwargs):
         _pairing.active = False
 
 
+# Advisory xdist ordering hint only: keeps longer mailbox suites at the front of the
+# worksteal queue without filtering or changing which tests run.
+_HEAVY_FILES = frozenset(
+    {
+        "test_preview_proton_shape.py",
+        "test_folder_rules_resume.py",
+        "test_preview_rules_bounded.py",
+        "test_identity_index_integration.py",
+        "test_cleanup_resume.py",
+        "test_search_text_window.py",
+        "test_preview_speed.py",
+        "test_preview_subject_transport.py",
+        "test_preview_identity_cost.py",
+        "test_mark_read.py",
+        "test_cleanup_chunks.py",
+        "test_rules_batches.py",
+        "test_rules_timer_hostile.py",
+    }
+)
+
+
 def pytest_collection_modifyitems(items):
-    """Tests of POSIX facts stay out of a Windows run, each for the reason windows_skips gives."""
+    """Tests of POSIX facts stay out of a Windows run, each for the reason windows_skips gives.
+
+    Schedule slow and heavy-mailbox tests first so xdist worksteal does not leave
+    long tests running alone at the end of a parallel run.
+    """
     if sys.platform == "win32":
         for item in items:
             reason = skip_reason(item.nodeid.removeprefix("tests/"))
             if reason:
                 item.add_marker(pytest.mark.skip(reason=reason))
+    items.sort(
+        key=lambda item: (
+            0 if item.get_closest_marker("slow") is not None else 1,
+            0 if item.path.name in _HEAVY_FILES else 1,
+        )
+    )
 
 
 @pytest.fixture(autouse=True)

@@ -96,20 +96,121 @@ def hdr(
     return extra + raw
 
 
+class _TrackedSet(set):
+    """Set subclass that bumps Msg._global_rev on any in-place mutation."""
+
+    def add(self, element):
+        Msg._global_rev += 1
+        super().add(element)
+
+    def discard(self, element):
+        Msg._global_rev += 1
+        super().discard(element)
+
+    def remove(self, element):
+        Msg._global_rev += 1
+        super().remove(element)
+
+    def clear(self):
+        Msg._global_rev += 1
+        super().clear()
+
+    def pop(self):
+        Msg._global_rev += 1
+        return super().pop()
+
+    def update(self, *others):
+        Msg._global_rev += 1
+        super().update(*others)
+
+    def difference_update(self, *others):
+        Msg._global_rev += 1
+        super().difference_update(*others)
+
+    def intersection_update(self, *others):
+        Msg._global_rev += 1
+        super().intersection_update(*others)
+
+    def symmetric_difference_update(self, other):
+        Msg._global_rev += 1
+        super().symmetric_difference_update(other)
+
+    def __ior__(self, other):
+        Msg._global_rev += 1
+        return super().__ior__(other)
+
+    def __isub__(self, other):
+        Msg._global_rev += 1
+        return super().__isub__(other)
+
+    def __iand__(self, other):
+        Msg._global_rev += 1
+        return super().__iand__(other)
+
+    def __ixor__(self, other):
+        Msg._global_rev += 1
+        return super().__ixor__(other)
+
+
+class _TrackedDict(dict):
+    """Dict subclass that bumps its revision counter on any mutation."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._rev = 0
+
+    def __setitem__(self, key, value):
+        self._rev += 1
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        self._rev += 1
+        super().__delitem__(key)
+
+    def pop(self, *args):
+        self._rev += 1
+        return super().pop(*args)
+
+    def popitem(self):
+        self._rev += 1
+        return super().popitem()
+
+    def clear(self):
+        self._rev += 1
+        super().clear()
+
+    def update(self, *args, **kwargs):
+        self._rev += 1
+        super().update(*args, **kwargs)
+
+    def setdefault(self, key, default=None):
+        self._rev += 1
+        return super().setdefault(key, default)
+
+
 class Msg:
     _counter = 0
+    _global_rev = 0
 
     def __init__(
         self, headers, folder="INBOX", labels=(), starred=False, body=b"Body text\r\n", flags=()
     ):
         Msg._counter += 1
-        self.pid = f"P{Msg._counter}"
-        self.headers = headers  # raw header block (bytes, CRLF, no blank line)
-        self.body = body
-        self.folder = folder
-        self.labels = set(labels)
-        self.starred = starred
-        self.flags = set(flags)
+        Msg._global_rev += 1
+        object.__setattr__(self, "pid", f"P{Msg._counter}")
+        # raw header block (bytes, CRLF, no blank line)
+        object.__setattr__(self, "headers", headers)
+        object.__setattr__(self, "body", body)
+        object.__setattr__(self, "folder", folder)
+        object.__setattr__(self, "labels", _TrackedSet(labels))
+        object.__setattr__(self, "starred", starred)
+        object.__setattr__(self, "flags", _TrackedSet(flags))
+
+    def __setattr__(self, name, value):
+        if name in ("labels", "flags") and not isinstance(value, _TrackedSet):
+            value = _TrackedSet(value)
+        Msg._global_rev += 1
+        object.__setattr__(self, name, value)
 
     def __repr__(self):
         return (
@@ -161,7 +262,8 @@ class BridgeSim:
         self.custom_folders = list(folders)
         self.user_labels = list(labels)
         self.copyuid = copyuid
-        self.messages: dict[str, Msg] = {}
+        self.messages: dict[str, Msg] = _TrackedDict()
+        self._last_sync_key = None
         self.lock = threading.RLock()
         self.uidvalidity: dict[str, int] = {}
         self.uidmap: dict[str, dict[int, str]] = {}
@@ -211,9 +313,25 @@ class BridgeSim:
                 result.append(pid)
         return result
 
+    def _sync_state_key(self):
+        msg_rev = getattr(self.messages, "_rev", None)
+        if msg_rev is None:
+            return None
+        return (
+            Msg._global_rev,
+            msg_rev,
+            tuple(self.custom_folders),
+            tuple(self.user_labels),
+            self.show_all_mail,
+        )
+
     def sync(self):
+        default_members = getattr(self.members, "__func__", None) is BridgeSim.members
+        state_key = self._sync_state_key() if default_members else None
+        if state_key is not None and state_key == self._last_sync_key:
+            return
         names = self.mailbox_names()
-        if getattr(self.members, "__func__", None) is BridgeSim.members:
+        if default_members:
             # Build all views in one pass. Keep direct fixture changes visible on
             # every command, including folder/label changes and message removal.
             members = {name: [] for name in names}
@@ -245,6 +363,7 @@ class BridgeSim:
                 if pid not in present:
                     mapping[self.next_uid[name]] = pid
                     self.next_uid[name] += 1
+        self._last_sync_key = state_key
 
     def add(self, msg: Msg):
         with self.lock:
@@ -294,6 +413,8 @@ class BridgeSim:
             self.uidmap[name] = {i + 1: pid for i, pid in enumerate(pids)}
             self.next_uid[name] = len(pids) + 1
             self.deleted[name] = set()
+            Msg._global_rev += 1
+            self._last_sync_key = None
 
     # Bridge connector operations
     def label(self, pid, name):
@@ -661,11 +782,14 @@ class BridgeSim:
                 if terms[:1] == ["UID"]:
                     available = self._uids(terms[1], mapping)
                     terms = terms[2:]
-                found = [
-                    uid
-                    for uid in available
-                    if self._match(self.messages[mapping[uid]], list(terms))
-                ]
+                if terms == ["ALL"]:
+                    found = list(available)
+                else:
+                    found = [
+                        uid
+                        for uid in available
+                        if self._match(self.messages[mapping[uid]], list(terms))
+                    ]
                 return b"* SEARCH " + " ".join(map(str, sorted(found))).encode() + b"\r\n" + ok
             if op == "FETCH":
                 if not uid_op:
@@ -688,42 +812,61 @@ class BridgeSim:
                 out = []
                 ordered = sorted(mapping)
                 positions = {uid: index for index, uid in enumerate(ordered, 1)}
+                query_upper = query.upper()
+                want_envelope = b"ENVELOPE" in query_upper
+                want_idate = b"INTERNALDATE" in query_upper
+                want_flags = b"FLAGS" in query_upper
+                want_size = b"RFC822.SIZE" in query_upper
+                want_bodystructure = b"BODYSTRUCTURE" in query_upper
+                section = re.search(rb"BODY\.PEEK\[1\](?:<(\d+)\.(\d+)>)?", query, re.IGNORECASE)
+                fm = re.search(rb"BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]", query, re.IGNORECASE)
+                fm_names = {n.decode().upper() for n in fm.group(1).split()} if fm else None
+                whole = re.search(rb"BODY\.PEEK\[\]<0\.(\d+)>", query, re.IGNORECASE)
+                whole_limit = int(whole.group(1)) if whole else None
+                want_full_header = not fm and bool(
+                    re.search(rb"BODY\.PEEK\[HEADER\]", query, re.IGNORECASE)
+                )
+                sec_start = int(section.group(1) or 0) if section else 0
+                sec_len = (
+                    int(section.group(2)) if section and section.group(2) is not None else None
+                )
+                sec_origin = f"<{sec_start}>" if section and section.group(1) is not None else ""
                 for uid in fetched_uids:
                     pid = mapping[uid]
                     if (name, pid) in self.fetch_omit:
                         continue
                     msg = self.messages[pid]
                     seq = positions[uid]
-                    item = f"* {seq} FETCH (UID {uid}".encode()
-                    if b"ENVELOPE" in query.upper():
-                        item += b" ENVELOPE " + envelope_from_headers(msg.headers)
-                    if b"INTERNALDATE" in query.upper():
-                        item += b' INTERNALDATE "17-Oct-2026 09:00:00 +0000"'
-                    if b"FLAGS" in query.upper():
-                        item += b" FLAGS (" + " ".join(sorted(msg.flags)).encode() + b")"
-                    if b"RFC822.SIZE" in query.upper():
-                        item += b" RFC822.SIZE " + str(len(msg.headers) + len(msg.body)).encode()
-                    if b"BODYSTRUCTURE" in query.upper():
+                    parts = [f"* {seq} FETCH (UID {uid}".encode()]
+                    if want_envelope:
+                        parts.append(b" ENVELOPE ")
+                        parts.append(envelope_from_headers(msg.headers))
+                    if want_idate:
+                        parts.append(b' INTERNALDATE "17-Oct-2026 09:00:00 +0000"')
+                    if want_flags:
+                        fl = msg.flags
+                        fl_str = (
+                            next(iter(fl)) if len(fl) == 1 else " ".join(sorted(fl)) if fl else ""
+                        )
+                        parts.append(b" FLAGS (" + fl_str.encode() + b")")
+                    if want_size:
+                        parts.append(
+                            b" RFC822.SIZE " + str(len(msg.headers) + len(msg.body)).encode()
+                        )
+                    if want_bodystructure:
                         # One text/plain part is enough for thread and snippet reads.
                         lines = msg.body.count(b"\n")
-                        item += (
+                        parts.append(
                             b' BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" '
                             + f"{len(msg.body)} {lines}".encode()
                             + b" NIL NIL NIL)"
                         )
-                    section = re.search(
-                        rb"BODY\.PEEK\[1\](?:<(\d+)\.(\d+)>)?", query, re.IGNORECASE
-                    )
-                    fm = re.search(
-                        rb"BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]", query, re.IGNORECASE
-                    )
-                    if whole := re.search(rb"BODY\.PEEK\[\]<0\.(\d+)>", query, re.IGNORECASE):
-                        block = (msg.headers + b"\r\n" + msg.body)[: int(whole.group(1))]
-                        item += f" BODY[]<0> {{{len(block)}}}\r\n".encode() + block
-                    if fm:
-                        names = {n.decode().upper() for n in fm.group(1).split()}
-                        block = self._fetch_headers(msg, names)
-                        item += (
+                    if whole_limit is not None:
+                        block = (msg.headers + b"\r\n" + msg.body)[:whole_limit]
+                        parts.append(f" BODY[]<0> {{{len(block)}}}\r\n".encode() + block)
+                    if fm is not None:
+                        block = self._fetch_headers(msg, fm_names)
+                        parts.append(
                             b" BODY[HEADER.FIELDS ("
                             + fm.group(1)
                             + b")] {"
@@ -731,17 +874,18 @@ class BridgeSim:
                             + b"}\r\n"
                             + block
                         )
-                    elif re.search(rb"BODY\.PEEK\[HEADER\]", query, re.IGNORECASE):
+                    elif want_full_header:
                         block = msg.headers + b"\r\n"
-                        item += b" BODY[HEADER] {" + str(len(block)).encode() + b"}\r\n" + block
-                    elif section:
-                        start = int(section.group(1) or 0)
-                        block = msg.body[start:]
-                        if section.group(2) is not None:
-                            block = block[: int(section.group(2))]
-                        origin = f"<{start}>" if section.group(1) is not None else ""
-                        item += f" BODY[1]{origin} {{{len(block)}}}\r\n".encode() + block
-                    out.append(item + b")\r\n")
+                        parts.append(
+                            b" BODY[HEADER] {" + str(len(block)).encode() + b"}\r\n" + block
+                        )
+                    elif section is not None:
+                        block = msg.body[sec_start:]
+                        if sec_len is not None:
+                            block = block[:sec_len]
+                        parts.append(f" BODY[1]{sec_origin} {{{len(block)}}}\r\n".encode() + block)
+                    parts.append(b")\r\n")
+                    out.append(b"".join(parts))
                 return b"".join(out) + ok
             # ----- mutations ---------------------------------------------------
             if op in ("STORE", "MOVE", "COPY", "EXPUNGE"):

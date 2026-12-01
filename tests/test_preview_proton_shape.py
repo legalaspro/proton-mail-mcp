@@ -17,6 +17,7 @@ from datetime import datetime
 from email import policy
 from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,25 @@ def headers(identifier, *, sender="offers@updates.example.invalid", date="17 Oct
     ).encode()
 
 
+@lru_cache(maxsize=8)
+def _filler_rows(count):
+    return tuple(
+        (str(index + 1), headers(f"<filler{index:08d}@example.invalid>", date="01 Jan 2020"))
+        for index in range(count)
+    )
+
+
+@lru_cache(maxsize=100_000)
+def _message_day(raw):
+    parsed = BytesParser(policy=policy.default).parsebytes(raw)
+    return parsedate_to_datetime(str(parsed["Date"])).date()
+
+
+@lru_cache(maxsize=1024)
+def _imap_day(value):
+    return datetime.strptime(value, "%d-%b-%Y").date()
+
+
 class ProtonShapePeer(CleanupIMAPPeer):
     def __init__(self, clock, identifiers, *, mailbox_size=20_027, costs=DEFAULT_COSTS):
         super().__init__()
@@ -94,10 +114,11 @@ class ProtonShapePeer(CleanupIMAPPeer):
                 "Labels/Receipts",
             )
         }
-        for index in range(mailbox_size - len(identifiers)):
-            raw = headers(f"<filler{index:08d}@example.invalid>", date="01 Jan 2020")
-            self.folders["Archive"][str(index + 1)] = raw
-            self.folders["All Mail"][str(index + 1)] = raw
+        filler_count = mailbox_size - len(identifiers)
+        if filler_count > 0:
+            filler = dict(_filler_rows(filler_count))
+            self.folders["Archive"] = filler
+            self.folders["All Mail"] = dict(filler)
         for index, identifier in enumerate(identifiers):
             # Independent folder UID spaces deliberately collide.
             folder = "INBOX" if index % 2 == 0 else "Spam"
@@ -140,18 +161,17 @@ class ProtonShapePeer(CleanupIMAPPeer):
             for index, term in enumerate(terms)
             if term in ("SINCE", "BEFORE")
         ]
-        parsed = BytesParser(policy=policy.default).parsebytes(raw)
-        day = parsedate_to_datetime(str(parsed["Date"])).date()
+        day = _message_day(raw)
         if dates:
             for term, value in dates:
-                limit = datetime.strptime(value, "%d-%b-%Y").date()
+                limit = _imap_day(value)
                 if term == "SINCE" and day < limit or term == "BEFORE" and day >= limit:
                     return False
         if "ON" in terms:
             # Canonical lookups send only an OR tree of ON days.
             words = [term for term in terms if term != "OR"]
             assert len(words) % 2 == 0 and set(words[::2]) == {"ON"}
-            return day in {datetime.strptime(value, "%d-%b-%Y").date() for value in words[1::2]}
+            return day in {_imap_day(value) for value in words[1::2]}
         return CleanupIMAPPeer.matches(raw, criteria)
 
 

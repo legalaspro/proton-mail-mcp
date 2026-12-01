@@ -12,6 +12,8 @@ updates:
     versioning-strategy: increase-if-necessary
     open-pull-requests-limit: 5
     groups: {python: {patterns: ["*"]}}
+    # mcp 2 removes FastMCP; migrating to it is a separate change.
+    ignore: [{dependency-name: "mcp", versions: [">=2"]}]
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}

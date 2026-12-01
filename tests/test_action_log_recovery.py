@@ -219,3 +219,180 @@ def test_execution_progress_cannot_replace_undo_identity(action, field, changed)
     progress["message"][field] = changed
     with pytest.raises(MailError, match="invalid execution identity"):
         replay_records([original, progress])
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        {"action": "move_to_trash", "status": "in_progress", "messages": []},
+        {"action": "move_to_trash", "log_id": None, "status": "in_progress", "messages": []},
+        {"action": "move_to_trash", "log_id": "", "status": "in_progress", "messages": []},
+        {"action": "move_to_trash", "log_id": 123, "status": "in_progress", "messages": []},
+    ],
+)
+def test_action_record_without_valid_log_id_is_refused(tmp_path, bad_record):
+    with pytest.raises(MailError, match="invalid"):
+        replay_records([bad_record])
+
+    # Full-parse path refuses even when followed by a progress row without action_log_id.
+    full_log = ActionLog(tmp_path / "full.jsonl")
+    progress = {"action": "execute_progress", "index": 0, "message": {}}
+    full_log.path.write_bytes(
+        (json.dumps(bad_record) + "\n" + json.dumps(progress) + "\n").encode("ascii")
+    )
+    with pytest.raises(MailError, match="invalid"):
+        read(full_log)
+
+    # Incremental cached path refuses too, and leaves the previously cached state intact.
+    cached_log = ActionLog(tmp_path / "cached.jsonl")
+    valid = {"action": "move_to_trash", "log_id": "a" * 32, "status": "completed", "messages": []}
+    cached_log.path.write_bytes((json.dumps(valid) + "\n").encode("ascii"))
+    assert read(cached_log) == [valid]
+    with cached_log.path.open("ab") as handle:
+        handle.write((json.dumps(bad_record) + "\n").encode("ascii"))
+    with pytest.raises(MailError, match="invalid"):
+        read(cached_log)
+    with pytest.raises(MailError, match="invalid"):
+        read(cached_log)
+
+
+def test_cache_detects_same_length_inplace_prefix_changes(tmp_path):
+    log = ActionLog(tmp_path / "inplace.jsonl")
+    first = {"action": "audit", "marker": "AAAA"}
+    second = {"action": "audit", "marker": "BBBB"}
+    original = (json.dumps(first) + "\n" + json.dumps(second) + "\n").encode("ascii")
+    log.path.write_bytes(original)
+    assert read(log) == [first, second]
+
+    # Same-length valid-JSON rewrite in the cached prefix must invalidate the cache.
+    rewritten = original.replace(b"AAAA", b"ZZZZ")
+    assert len(rewritten) == len(original)
+    log.path.write_bytes(rewritten)
+    assert [row["marker"] for row in read(log)] == ["ZZZZ", "BBBB"]
+
+    # Same-length corruption in the cached prefix must be detected and refused.
+    corrupted = rewritten.replace(b'{"action"', b"{!broken!", 1)
+    assert len(corrupted) == len(rewritten)
+    log.path.write_bytes(corrupted)
+    with pytest.raises(MailError, match="invalid"):
+        read(log)
+
+
+def test_cache_handles_truncate_rewrite_and_completed_tail(tmp_path):
+    log = ActionLog(tmp_path / "truncate.jsonl")
+    first = {"action": "audit", "seq": 1}
+    second = {"action": "audit", "seq": 2}
+    log.path.write_bytes((json.dumps(first) + "\n" + json.dumps(second) + "\n").encode("ascii"))
+    assert read(log) == [first, second]
+
+    # Truncate and rewrite with a shorter log.
+    replacement = {"action": "audit", "seq": 9}
+    log.path.write_bytes((json.dumps(replacement) + "\n").encode("ascii"))
+    assert read(log) == [replacement]
+
+    # Unterminated tail ignored until completed by a later write.
+    tail_prefix = b'{"action":"audit","seq":10'
+    with log.path.open("ab") as handle:
+        handle.write(tail_prefix)
+    assert read(log) == [replacement]
+    with log.path.open("ab") as handle:
+        handle.write(b"}\n")
+    assert read(log) == [replacement, {"action": "audit", "seq": 10}]
+
+
+def test_cached_reads_isolate_nested_mutable_structures(tmp_path):
+    log = ActionLog(tmp_path / "isolated.jsonl")
+    run_id = "r" * 32
+    action = {
+        "action": "move_to_folder",
+        "log_id": "1" * 32,
+        "run_id": run_id,
+        "chunk_index": 0,
+        "approved_total": 1,
+        "status": "completed",
+        "partial": False,
+        "params": {"folder": "Archive"},
+        "client": {"name": "tester", "nested": ["v1"]},
+        "messages": [
+            {
+                "status": "done",
+                "folders_before": ["INBOX"],
+                "fingerprint": ["<m@example.test>", "date", 12],
+            }
+        ],
+    }
+    run_start = {
+        "action": "run_start",
+        "run_id": run_id,
+        "timestamp": "2026-11-30T00:00:00+00:00",
+        "approved_total": 1,
+        "token_digest": "t" * 64,
+        "client": {"name": "tester"},
+    }
+    log.path.write_bytes((json.dumps(run_start) + "\n" + json.dumps(action) + "\n").encode("ascii"))
+
+    with log.transaction(readonly=True) as tx:
+        first_read = tx.records(include_runs=True)
+    first_read[0]["params"]["folder"] = "TAMPERED"
+    first_read[0]["client"]["nested"].append("tampered")
+    first_read[0]["messages"][0]["folders_before"].append("Trash")
+    first_read[0]["messages"][0]["fingerprint"][0] = "tampered"
+    first_read[1]["client"]["name"] = "TAMPERED"
+
+    # Exact cache hit must not see caller mutations.
+    with log.transaction(readonly=True) as tx:
+        second_read = tx.records(include_runs=True)
+    assert second_read[0]["params"]["folder"] == "Archive"
+    assert second_read[0]["client"]["nested"] == ["v1"]
+    assert second_read[0]["messages"][0]["folders_before"] == ["INBOX"]
+    assert second_read[0]["messages"][0]["fingerprint"][0] == "<m@example.test>"
+    assert second_read[1]["client"]["name"] == "tester"
+
+    # Mutating a run record returned by a cache hit must not leak into a later cache hit.
+    second_read[0]["params"]["folder"] = "TAMPERED_AGAIN"
+    second_read[1]["client"]["name"] = "TAMPERED_ON_HIT"
+    with log.transaction(readonly=True) as tx:
+        repeat_hit = tx.records(include_runs=True)
+    assert repeat_hit[0]["params"]["folder"] == "Archive"
+    assert repeat_hit[1]["client"]["name"] == "tester"
+
+    # Force an incremental cache read via append after cache-hit mutations.
+    repeat_hit[1]["client"]["name"] = "TAMPERED_BEFORE_APPEND"
+    with log.path.open("ab") as handle:
+        handle.write((json.dumps({"action": "audit", "seq": 2}) + "\n").encode("ascii"))
+    with log.transaction(readonly=True) as tx:
+        third_read = tx.records(include_runs=True)
+    assert third_read[0]["params"]["folder"] == "Archive"
+    assert third_read[0]["messages"][0]["folders_before"] == ["INBOX"]
+    assert third_read[2]["client"]["name"] == "tester"
+
+
+@pytest.mark.parametrize("bad_row", ["x", 1, None, [1, 2]])
+@pytest.mark.parametrize("action", ["move_to_trash", "undo_action"])
+def test_non_object_message_rows_are_refused_on_full_and_cached_reads(tmp_path, action, bad_row):
+    bad_record = {
+        "action": action,
+        "log_id": "b" * 32,
+        "status": "completed",
+        "messages": [bad_row],
+    }
+    with pytest.raises(MailError, match="invalid"):
+        replay_records([bad_record])
+
+    # Full-parse path refuses.
+    full_log = ActionLog(tmp_path / "full-bad-msg.jsonl")
+    full_log.path.write_bytes((json.dumps(bad_record) + "\n").encode("ascii"))
+    with pytest.raises(MailError, match="invalid"):
+        read(full_log)
+
+    # Incremental cached path refuses too, and keeps refusing on repeat reads.
+    cached_log = ActionLog(tmp_path / "cached-bad-msg.jsonl")
+    valid = {"action": "move_to_trash", "log_id": "a" * 32, "status": "completed", "messages": []}
+    cached_log.path.write_bytes((json.dumps(valid) + "\n").encode("ascii"))
+    assert read(cached_log) == [valid]
+    with cached_log.path.open("ab") as handle:
+        handle.write((json.dumps(bad_record) + "\n").encode("ascii"))
+    with pytest.raises(MailError, match="invalid"):
+        read(cached_log)
+    with pytest.raises(MailError, match="invalid"):
+        read(cached_log)

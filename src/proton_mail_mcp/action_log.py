@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -75,68 +76,111 @@ class _LogBusy(MailError):
     """Another writer holds the journal lock."""
 
 
-def replay_records(
-    records: list[dict[str, Any]], *, include_runs: bool = False
-) -> list[dict[str, Any]]:
-    """Fold append-only execution updates; legacy and undo records stay intact."""
-    result = []
-    executions = {}
+_PROGRESS_IDENTITY_KEYS = (
+    "message_id",
+    "folder",
+    "source_folder",
+    "destination_folder",
+    "uid_before",
+    "uidvalidity_before",
+    "folders_before",
+    "memberships_before",
+    "message_id_digest",
+    "url_digest",
+    "method",
+    "size",
+    "internaldate",
+    "fingerprint",
+    "seen_before",
+    "destination_before",
+    "destination_uidvalidity",
+    "destination_uidnext",
+)
+_CACHE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _clone_value(value: Any) -> Any:
+    value_type = type(value)
+    if (
+        value_type is str
+        or value_type is int
+        or value_type is bool
+        or value is None
+        or value_type is float
+    ):
+        return value
+    if value_type is dict:
+        return {key: _clone_value(item) for key, item in value.items()}
+    if value_type is list:
+        return [_clone_value(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _clone_record(record: dict[str, Any]) -> dict[str, Any]:
+    return {key: _clone_value(item) for key, item in record.items()}
+
+
+def _fold_records(
+    records: list[dict[str, Any]],
+    result: list[dict[str, Any]],
+    executions: dict[Any, dict[str, Any]],
+    run_events: list[dict[str, Any]] | None = None,
+) -> None:
+    """Fold append-only execution updates onto (result, executions, run_events)."""
     for record in records:
-        if record.get("action") in RUN_EVENTS:
+        action = record.get("action")
+        if action in RUN_EVENTS:
+            if run_events is not None:
+                run_events.append(_clone_record(record))
             continue
-        if record.get("action") not in {"execute_progress", "execute_result"}:
-            # Do not modify the caller's records (including nested messages).
-            record = dict(record)
-            if isinstance(record.get("messages"), list):
-                record["messages"] = [dict(row) for row in record["messages"]]
-            result.append(record)
-            if record.get("action") in _ACTIONS:
-                if record.get("log_id") in executions:
+        if action != "execute_progress" and action != "execute_result":
+            messages = record.get("messages")
+            if isinstance(messages, list) and any(not isinstance(row, dict) for row in messages):
+                raise MailError("Cleanup action log is invalid; refusing changes")
+            # Do not modify the caller's records (including nested structures).
+            copied = _clone_record(record)
+            result.append(copied)
+            if action in _ACTIONS:
+                log_id = copied.get("log_id")
+                if not isinstance(log_id, str) or not log_id:
+                    raise MailError("Cleanup action log is invalid; refusing changes")
+                if log_id in executions:
                     raise MailError("Cleanup action log has duplicate IDs")
-                executions[record["log_id"]] = record
+                executions[log_id] = copied
             continue
         original = executions.get(record.get("action_log_id"))
         if original is None or original.get("status") != "in_progress":
             raise MailError("Cleanup action log has invalid execution progress")
-        if record["action"] == "execute_progress":
+        if action == "execute_progress":
             index, entry = record.get("index"), record.get("message")
+            messages = original["messages"]
             if (
                 type(index) is not int
-                or not 0 <= index < len(original["messages"])
+                or not 0 <= index < len(messages)
                 or not isinstance(entry, dict)
-                or any(
-                    entry.get(key) != original["messages"][index].get(key)
-                    for key in (
-                        "message_id",
-                        "folder",
-                        "source_folder",
-                        "destination_folder",
-                        "uid_before",
-                        "uidvalidity_before",
-                        "folders_before",
-                        "memberships_before",
-                        "message_id_digest",
-                        "url_digest",
-                        "method",
-                        "size",
-                        "internaldate",
-                        "fingerprint",
-                        "seen_before",
-                        "destination_before",
-                        "destination_uidvalidity",
-                        "destination_uidnext",
-                    )
-                )
             ):
                 raise MailError("Cleanup action log has invalid execution identity")
-            original["messages"][index] = dict(entry)
+            orig_row = messages[index]
+            for key in _PROGRESS_IDENTITY_KEYS:
+                if entry.get(key) != orig_row.get(key):
+                    raise MailError("Cleanup action log has invalid execution identity")
+            messages[index] = _clone_record(entry)
         else:
             original["partial"] = record["partial"]
             original["status"] = record.get(
                 "status", "partial" if record["partial"] else "completed"
             )
             if "error" in record:
-                original["error"] = record["error"]
+                original["error"] = _clone_value(record["error"])
+
+
+def replay_records(
+    records: list[dict[str, Any]], *, include_runs: bool = False
+) -> list[dict[str, Any]]:
+    """Fold append-only execution updates; legacy and undo records stay intact."""
+    result: list[dict[str, Any]] = []
+    executions: dict[Any, dict[str, Any]] = {}
+    _fold_records(records, result, executions)
     if include_runs:
         return [*result, *replay_runs(records, list(executions.values()))]
     # Per-chunk recovery depends on that chunk's execution identity, not on
@@ -207,9 +251,39 @@ def audit_record(
     }
 
 
+def _parse_log_bytes(raw: bytes) -> tuple[list[dict[str, Any]], bytes, int]:
+    """Parse complete LF-delimited JSONL lines; return (records, tail, complete_len)."""
+    parsed: list[dict[str, Any]] = []
+    tail = b""
+    pos = 0
+    total = len(raw)
+    try:
+        while pos < total:
+            nl = raw.find(b"\n", pos)
+            if nl < 0:
+                # Only an unterminated final append can be discarded.
+                tail = raw[pos:]
+                break
+            line = raw[pos : nl + 1]
+            pos = nl + 1
+            if b"\0" in line:
+                fragment, digest = line[:-1].rsplit(b"\0", 1)
+                if digest != hashlib.sha256(fragment).hexdigest().encode("ascii"):
+                    raise ValueError("Invalid interrupted-append seal")
+                continue
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("Non-object record")
+            parsed.append(record)
+    except (ValueError, UnicodeError):
+        raise MailError("Cleanup action log is invalid; refusing changes") from None
+    return parsed, tail, pos
+
+
 class LogTransaction:
-    def __init__(self, descriptor: int | None):
+    def __init__(self, descriptor: int | None, *, owner: ActionLog | None = None):
         self.descriptor = descriptor
+        self._owner = owner
         self._tail: bytes | None = None
         self._failed = False
 
@@ -221,27 +295,45 @@ class LogTransaction:
         # A duplicated descriptor preserves the locked original and does not
         # change its O_APPEND semantics when the read offset reaches EOF.
         with os.fdopen(os.dup(self.descriptor), "rb") as stream:
-            try:
-                result = []
-                tail = b""
-                for line in stream:
-                    if not line.endswith(b"\n"):
-                        # Only an unterminated final append can be discarded.
-                        tail = line
-                        break
-                    if b"\0" in line:
-                        fragment, digest = line[:-1].rsplit(b"\0", 1)
-                        if digest != hashlib.sha256(fragment).hexdigest().encode("ascii"):
-                            raise ValueError("Invalid interrupted-append seal")
-                        continue
-                    result.append(json.loads(line))
-            except (ValueError, UnicodeError):
-                raise MailError("Cleanup action log is invalid; refusing changes") from None
-        if any(not isinstance(record, dict) for record in result):
-            raise MailError("Cleanup action log is invalid; refusing changes")
-        result = replay_records(result, include_runs=include_runs)
+            raw = stream.read()
+        cache = self._owner._cache if self._owner is not None else None
+        if cache is not None and raw.startswith(cache[0]):
+            prefix, cached_result, cached_run_events = cache
+            delta = raw[len(prefix) :]
+            if not delta:
+                base_result = [_clone_record(rec) for rec in cached_result]
+                self._tail = b""
+                if include_runs:
+                    execs = [rec for rec in base_result if rec.get("action") in _ACTIONS]
+                    run_events = [_clone_record(ev) for ev in cached_run_events]
+                    return [*base_result, *replay_runs(run_events, execs)]
+                return base_result
+            delta_records, tail, delta_complete = _parse_log_bytes(delta)
+            new_result = [_clone_record(rec) for rec in cached_result]
+            new_execs = {rec["log_id"]: rec for rec in new_result if rec.get("action") in _ACTIONS}
+            new_run_events = [_clone_record(ev) for ev in cached_run_events]
+            _fold_records(delta_records, new_result, new_execs, new_run_events)
+            complete_bytes = raw[: len(prefix) + delta_complete]
+        else:
+            parsed, tail, complete_len = _parse_log_bytes(raw)
+            new_result = []
+            new_execs = {}
+            new_run_events = []
+            _fold_records(parsed, new_result, new_execs, new_run_events)
+            complete_bytes = raw[:complete_len]
+        if self._owner is not None:
+            if len(complete_bytes) <= _CACHE_MAX_BYTES:
+                self._owner._cache = (
+                    complete_bytes,
+                    [_clone_record(rec) for rec in new_result],
+                    [_clone_record(ev) for ev in new_run_events],
+                )
+            else:
+                self._owner._cache = None
         self._tail = tail
-        return result
+        if include_runs:
+            return [*new_result, *replay_runs(new_run_events, list(new_execs.values()))]
+        return new_result
 
     def append(self, record: dict[str, Any]) -> None:
         if self.descriptor is None or self._failed:
@@ -274,6 +366,7 @@ class LogTransaction:
 class ActionLog:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else default_log_path()
+        self._cache: tuple[bytes, list[dict[str, Any]], list[dict[str, Any]]] | None = None
 
     def ensure_run(self, transaction: LogTransaction, context: dict[str, Any]) -> None:
         """Persist approval before a mutation, under the chunk's existing lock."""
@@ -410,7 +503,7 @@ class ActionLog:
                 localfs.lock(descriptor, exclusive=not readonly)
             except BlockingIOError:
                 raise _LogBusy("Cleanup action log is busy; retry the operation") from None
-            yield LogTransaction(descriptor)
+            yield LogTransaction(descriptor, owner=self)
         except OSError:
             raise MailError("Cleanup action log is unavailable") from None
         finally:

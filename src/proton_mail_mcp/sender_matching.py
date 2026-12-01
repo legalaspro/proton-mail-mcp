@@ -72,6 +72,10 @@ def sender_matches(value: Any, query: str, *, decoded: bool = False) -> bool:
     return query.casefold() in value.casefold()
 
 
+_UNFOLD_HEADER = re.compile(r"\r?\n[ \t]+")
+_SENDER_FIELD_MAP = {label.casefold(): key for key, label in _SENDER_FIELDS}
+
+
 def sender_snapshot(headers: Any) -> tuple[dict[str, str], bool]:
     """Retain parsed raw senders and reject ambiguity hidden by IMAP ENVELOPE.
 
@@ -80,14 +84,16 @@ def sender_snapshot(headers: Any) -> tuple[dict[str, str], bool]:
     names impersonating a different mailbox are never authorization evidence.
     Absent Sender/Reply-To copy From, as Gluon does, preserving snapshot digests.
     """
+    collected: dict[str, list[str]] = {"from": [], "sender": [], "reply_to": []}
+    if headers is not None:
+        for name, value in headers.raw_items():
+            target = _SENDER_FIELD_MAP.get(name.lower() if name.isascii() else name.casefold())
+            if target is not None:
+                collected[target].append(value)
     values: dict[str, str] = {}
     invalid = False
     for key, label in _SENDER_FIELDS:
-        fields = (
-            [value for name, value in headers.raw_items() if name.casefold() == label.casefold()]
-            if headers is not None
-            else []
-        )
+        fields = collected[key]
         if not fields:
             values[key] = values.get("from", "")
             invalid |= key == "from"
@@ -97,9 +103,17 @@ def sender_snapshot(headers: Any) -> tuple[dict[str, str], bool]:
             # BytesParser preserves raw RFC 6532 UTF-8 through surrogateescape;
             # decode strictly before parsing so a valid international display
             # name does not inherit an UndecodableBytesDefect from the byte API.
-            raw = fields[0].encode("utf-8", "surrogateescape").decode("utf-8", "strict")
-            raw = re.sub(r"\r?\n[ \t]+", " ", raw)
-            if any(not char.isprintable() and char != "\t" for char in raw):
+            first = fields[0]
+            raw = (
+                first
+                if first.isascii()
+                else first.encode("utf-8", "surrogateescape").decode("utf-8", "strict")
+            )
+            if "\n" in raw:
+                raw = _UNFOLD_HEADER.sub(" ", raw)
+            if not raw.isprintable() and any(
+                not char.isprintable() and char != "\t" for char in raw
+            ):
                 invalid = True
             text, addresses, flagged = _parsed_text(raw)
             values[key] = text
@@ -107,13 +121,13 @@ def sender_snapshot(headers: Any) -> tuple[dict[str, str], bool]:
                 flagged
                 or not addresses
                 or (key in {"from", "sender"} and len(addresses) != 1)
-                or any(not char.isprintable() for char in text)
+                or not text.isprintable()
             ):
                 invalid = True
             for complete, addr_spec, display_name in addresses:
                 if not complete:
                     invalid = True
-                if any(
+                if "@" in display_name and any(
                     match.casefold() != addr_spec.casefold()
                     for match in _DISPLAY_ADDRESS.findall(display_name)
                 ):

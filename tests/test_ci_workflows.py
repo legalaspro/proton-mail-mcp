@@ -312,7 +312,11 @@ def test_dependabot_opens_pull_requests_only_in_the_release_repo():
     for update in updates:
         first, *rest = update.splitlines()
         ecosystems.append(first.removeprefix("package-ecosystem: "))
-        settings = dict(re.fullmatch(r"    ([\w-]+): (\S.*)", line).groups() for line in rest)
+        settings = dict(
+            re.fullmatch(r"    ([\w-]+): (\S.*)", line).groups()
+            for line in rest
+            if not re.fullmatch(r"    #.*", line)
+        )
         assert settings.keys() <= {
             "directory",
             "schedule",
@@ -320,6 +324,7 @@ def test_dependabot_opens_pull_requests_only_in_the_release_repo():
             "versioning-strategy",
             "open-pull-requests-limit",
             "groups",
+            "ignore",
         }
         assert settings["directory"] == "/"
         assert settings["schedule"] == "{interval: weekly}"

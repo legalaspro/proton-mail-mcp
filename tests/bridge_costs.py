@@ -163,10 +163,16 @@ class ChargedThreading:
         return timer
 
 
+_PLAIN_NSTRING = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]+")
+
+
 def _nstring(value):
     """Gluon params.go addString: empty is NIL, otherwise Go strconv.Quote."""
     if value is None or value == "":
         return b"NIL"
+    text = value if type(value) is str else str(value)
+    if _PLAIN_NSTRING.fullmatch(text) is not None:
+        return ('"' + text + '"').encode("ascii")
     escapes = {
         "\a": r"\a",
         "\b": r"\b",
@@ -179,7 +185,7 @@ def _nstring(value):
         '"': r"\"",
     }
     result = ['"']
-    for char in str(value):
+    for char in text:
         code = ord(char)
         if char in escapes:
             result.append(escapes[char])
@@ -230,6 +236,9 @@ def _addresses(value):
         return b"NIL"
 
 
+_UNFOLD_RE = re.compile(r"\r?\n[ \t]+")
+
+
 @lru_cache(maxsize=100_000)
 def envelope_from_headers(raw):
     """Model the Gluon envelope rules used by the synthetic mailbox fixtures.
@@ -239,14 +248,30 @@ def envelope_from_headers(raw):
     flatten (rfc5322/address.go), encoded names decode (rfc5322/atom.go), and
     params.go splits an address at every @ before applying strconv.Quote.
     """
-    parsed = BytesParser(policy=policy.compat32).parsebytes(raw)
     first = {}
-    for name, value in parsed.raw_items():
-        # Preserve undecoded header values and unfold continuation lines.
-        value = value.encode("utf-8", errors="surrogateescape").decode(
-            "utf-8", errors="surrogateescape"
-        )
-        first.setdefault(name.lower(), re.sub(r"\r?\n[ \t]+", " ", value))
+    if raw.isascii() and b"\n " not in raw and b"\n\t" not in raw and b"\r\r" not in raw:
+        # Fast path for unfolded single-line ASCII headers used by large fixtures.
+        for line in raw.decode("ascii").split("\r\n"):
+            if not line:
+                break
+            colon = line.find(":")
+            if colon <= 0:
+                first = None
+                break
+            name = line[:colon].lower()
+            if name not in first:
+                first[name] = line[colon + 1 :].lstrip(" \t")
+    else:
+        first = None
+    if first is None:
+        parsed = BytesParser(policy=policy.compat32).parsebytes(raw)
+        first = {}
+        for name, value in parsed.raw_items():
+            # Preserve undecoded header values and unfold continuation lines.
+            value = value.encode("utf-8", errors="surrogateescape").decode(
+                "utf-8", errors="surrogateescape"
+            )
+            first.setdefault(name.lower(), _UNFOLD_RE.sub(" ", value))
 
     def addresses(field):
         return _addresses(first.get(field))

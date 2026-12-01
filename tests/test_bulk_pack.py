@@ -992,6 +992,8 @@ def test_a_stop_before_creation_reports_the_folder_still_missing(bulk):
 
 def test_unconfirmed_or_unlisted_creation_is_reported_as_such(bulk):
     case = bulk(2)
+    case.client.settings = replace(case.client.settings, timeout=0.05)
+    case.service.settings = case.client.settings
     preview = preview_move(case, params=CREATE)
     case.peer.hooks.append(
         lambda sid, folder, operation, command: (
@@ -1378,6 +1380,8 @@ def test_audit_marks_an_unconfirmed_folder_creation(bulk):
     from proton_mail_mcp.server import create_mcp
 
     case = bulk(2)
+    case.client.settings = replace(case.client.settings, timeout=0.05)
+    case.service.settings = case.client.settings
     mcp = create_mcp(case.client.settings, case.client)
     preview = preview_move(case, params=CREATE)
     case.peer.hooks.append(

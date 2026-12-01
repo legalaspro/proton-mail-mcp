@@ -160,7 +160,8 @@ def test_account_sync_timeout_preserves_resumable_capped_fallback(settings, monk
     assert result["next_cursor"]
 
 
-def test_warmed_index_keeps_window_cursor_completeness_reason(settings):
+def test_warmed_index_keeps_window_cursor_completeness_reason(settings, monkeypatch):
+    monkeypatch.setattr("proton_mail_mcp.search._default_since", lambda: "2026-09-27")
     reader, fake = complete_source(settings, count=3)
     reader.settings = replace(settings, search_index_catchup_max_messages=0)
     reader.search_index.remove("All Mail", "1", ["1"])
