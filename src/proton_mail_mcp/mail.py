@@ -47,7 +47,7 @@ MAX_MESSAGE_ID_BYTES = 4096
 MAX_DRAFT_BYTES = 10 * 1024 * 1024
 _ID = re.compile(r"<[^<>\s]+>")
 _CTRL_CHAR = re.compile(r"[\x00-\x1f\x7f]")
-_ASCII_ANGLE_MSGID = re.compile(r"^<[\x21\x23-\x26\x2a\x2b\x2d-\x3a\x3d\x3f-\x7e]+>$")
+_ASCII_ANGLE_MSGID = re.compile(r"<[\x21\x23-\x26\x2a\x2b\x2d-\x3a\x3d\x3f-\x7e]+>")
 _MSGID_SHAPE = re.compile(r"<[^<>]+>|[^<>]+")
 _BARE_RFC_MSGID = re.compile(r"[^<>\s@]+@[^<>\s@]+")
 _IMAP_QUOTED = re.compile(rb'([^"\\]*(?:\\.[^"\\]*)*)"', re.DOTALL)
@@ -1123,7 +1123,7 @@ def _ids(value: str) -> list[str]:
 def _message_id(value: str) -> str:
     if not isinstance(value, str):
         raise MailValidationError("Message-ID must be text")
-    if len(value) <= MAX_MESSAGE_ID_BYTES and _ASCII_ANGLE_MSGID.match(value) is not None:
+    if len(value) <= MAX_MESSAGE_ID_BYTES and _ASCII_ANGLE_MSGID.fullmatch(value) is not None:
         return value
     try:
         size = len(value.encode("utf-8"))

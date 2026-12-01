@@ -15,7 +15,13 @@ from test_unsubscribe import assert_read_only, newsletter, setup
 
 from proton_mail_mcp.cleanup_lookup import raw_message_id
 from proton_mail_mcp.guarded import _cleanup_message_id, _selector
-from proton_mail_mcp.mail import MailValidationError, _draft_message_id, _message_id
+from proton_mail_mcp.mail import (
+    MAX_MESSAGE_ID_BYTES,
+    MailValidationError,
+    _draft_message_id,
+    _ids,
+    _message_id,
+)
 
 CANONICAL = "<Sales.18@example.invalid>"
 SPELLINGS = [CANONICAL, CANONICAL[1:-1]]
@@ -51,6 +57,29 @@ def test_malformed_cleanup_ids_remain_invalid(identifier):
         _cleanup_message_id(identifier)
     with pytest.raises(MailValidationError):
         _message_id(identifier)
+
+
+def test_bracketed_message_id_rejects_trailing_newline_and_controls():
+    for identifier in (
+        "<a@example.test>\n",
+        "<a@example.test>\r",
+        "<a@example.test>\r\n",
+        "<a@example.test>\x00",
+        "<a@example.test>\x7f",
+        "<" + "a" * (MAX_MESSAGE_ID_BYTES - 1) + ">",
+    ):
+        with pytest.raises(
+            MailValidationError, match="Message-ID must be one bounded, control-free token"
+        ):
+            _message_id(identifier)
+    assert _ids("<a@example.test>\n") == ["<a@example.test>"]
+
+
+def test_selector_rejects_bracketed_id_with_trailing_newline():
+    with pytest.raises(
+        MailValidationError, match="Message-ID must be one bounded, control-free token"
+    ):
+        _selector(None, ["<a@example.test>\n"])
 
 
 def test_draft_control_rejection_is_preserved():

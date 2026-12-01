@@ -108,3 +108,8 @@ def test_quoted_local_at_sign_does_not_survive_address_split():
 def test_envelope_strings_use_go_quote(value, expected):
     # imap/params.go:88-102 delegates all nonempty strings to strconv.Quote.
     assert _nstring(value) == expected
+
+
+def test_nstring_escapes_trailing_newline():
+    assert _nstring("plain\n") == rb'"plain\n"'
+    assert _nstring("<a@example.test>\n") == rb'"<a@example.test>\n"'

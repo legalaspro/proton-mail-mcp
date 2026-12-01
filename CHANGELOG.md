@@ -2,15 +2,7 @@
 
 Notable changes to proton-mail-mcp. Entries describe behavior visible to MCP clients.
 
-## Unreleased
-
-### Changed
-
-- **Faster IMAP metadata parsing, search/preview paths, and action-log replay.** Speeds up
-  IMAP fetch parsing, RFC 5322 header parsing, search-index batch lookups, and append-only
-  action-log replay without changing tool schemas or safety gates.
-
-## 1.31.1 - 2026-11-30
+## 1.31.1 - 2026-12-01
 
 ### Changed
 
@@ -20,8 +12,21 @@ Notable changes to proton-mail-mcp. Entries describe behavior visible to MCP cli
   `click` 8.5.1, `pydantic` 2.14.4, `pydantic-core` 2.50.5, `pydantic-settings` 2.16.3,
   `python-multipart` 0.0.34, `sse-starlette` 3.7.1 and `typing-inspection` 0.4.5). `mcp` stays on
   1.30.0 (`mcp>=1.30,<2`).
+- **PDF streams with abbreviated filter names under `pypdf` 7.** `pypdf` 7 refuses to decode a
+  stream whose filter is an abbreviated name (`/Fl`, `/A85`, `/AHx`, `/LZW`, `/RL`, `/CCF`,
+  `/DCT`). If a page's content stream uses one, `read_attachment` skips that page and counts it
+  in `pages_failed`. Text inside a form XObject that uses one is left out without being counted.
+  A cross-reference stream that uses one makes `read_attachment` refuse the PDF.
+  `save_attachment` still keeps the file.
 - **The Claude Code plugin runs `mcp-proton-mail` 1.31.0.** The plugin's files and `plugin/uv.lock`
   move from 1.30.2 to 1.31.0 from PyPI.
+- **Faster IMAP metadata parsing, search/preview paths, and action-log replay.** Speeds up
+  IMAP fetch parsing, RFC 5322 header parsing, search-index batch lookups, and append-only
+  action-log replay without changing tool schemas or safety gates.
+- **Stricter cleanup action-log validation.** Operations that read the cleanup action log now
+  refuse it as invalid ("Cleanup action log is invalid; refusing changes") when an entry in a
+  record's `messages` list is not an object, or a cleanup action record has a missing, empty or
+  non-string `log_id` (previously accepted or failed with an unclear error).
 
 ## 1.31.0 - 2026-11-06
 

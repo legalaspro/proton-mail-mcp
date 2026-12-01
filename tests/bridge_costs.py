@@ -163,7 +163,7 @@ class ChargedThreading:
         return timer
 
 
-_PLAIN_NSTRING = re.compile(r"^[\x20\x21\x23-\x5b\x5d-\x7e]+$")
+_PLAIN_NSTRING = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]+")
 
 
 def _nstring(value):
@@ -171,7 +171,7 @@ def _nstring(value):
     if value is None or value == "":
         return b"NIL"
     text = value if type(value) is str else str(value)
-    if _PLAIN_NSTRING.match(text) is not None:
+    if _PLAIN_NSTRING.fullmatch(text) is not None:
         return ('"' + text + '"').encode("ascii")
     escapes = {
         "\a": r"\a",

@@ -3,7 +3,7 @@
 import pytest
 
 from proton_mail_mcp.cleanup_lookup import envelope_row, matching_rows
-from proton_mail_mcp.mail import MailValidationError
+from proton_mail_mcp.mail import MailValidationError, _ImapValues
 from proton_mail_mcp.protected import ProtectedPolicy
 
 
@@ -93,6 +93,21 @@ def test_unavailable_envelope_identity_blocks_only_matching_candidates(identifie
         assert matching_rows([row], ["<one@example.invalid>"])[0]["identity_invalid"]
     else:
         assert matching_rows([row], ["<one@example.invalid>"]) == []
+
+
+def test_envelope_message_id_with_escaped_trailing_newline_is_invalid():
+    wire = (
+        b'("Sat, 17 Oct 2026 09:00:00 +0000" "Synthetic message" '
+        b'((NIL NIL "sender" "example.test")) '
+        b'((NIL NIL "sender" "example.test")) '
+        b'((NIL NIL "sender" "example.test")) '
+        b'((NIL NIL "reader" "example.test")) '
+        rb'NIL NIL NIL "<one@example.test>\n")'
+    )
+    parsed = _ImapValues(wire).value()
+    assert parsed[9] == b"<one@example.test>\n"
+    row = envelope_row({"envelope": parsed}, "7", "All Mail", "12")
+    assert row["identity_invalid"] is True
 
 
 def test_one_envelope_containing_two_requested_ids_is_ambiguous():
