@@ -37,7 +37,7 @@ Issues = "https://github.com/legalaspro/proton-mail-mcp/issues"
 Changelog = "https://github.com/legalaspro/proton-mail-mcp/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "pytest-xdist>=3.6,<4", "httpx>=0.28,<1", "ruff>=0.12,<1", "cryptography>=46,<51"]
+dev = ["pytest>=8,<10", "pytest-xdist>=3.6,<4", "httpx>=0.28,<1", "ruff>=0.12,<1", "cryptography>=46,<52"]
 
 [project.scripts]
 proton-mail-mcp = "proton_mail_mcp.cli:main"
